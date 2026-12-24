@@ -321,17 +321,33 @@ export class SkyWayBridge {
         // the phone link. Newest input socket wins server-side: older
         // viewers are told to stop (leave SkyWay, drop media) and their
         // input is ignored from here on.
+        // Session-aware (2026-12-25 disconnect fix): a transient input
+        // WS drop makes the SAME tab reconnect 1s later while its old
+        // socket is still half-open here. Superseding that old socket
+        // sent "superseded" to the live tab, which left SkyWay and
+        // showed PS5映像が切れました — the repeated disconnect. Same
+        // session = silent replace, never a supersede notice.
+        const session = url.searchParams.get("session") || "";
+        conn.session = session;
+        let superseded = 0;
         for (const old of this.inputConns) {
+          if (session && old.session === session) {
+            old.superseded = true; // input ignored, no notice
+            try { old.socket.destroy(); } catch {}
+            this.inputConns.delete(old);
+            continue;
+          }
           old.superseded = true;
+          superseded++;
           this.stats.supersededViewers++;
           sendFrame(old, 1, Buffer.from(JSON.stringify(
             { type: "superseded" })));
           setTimeout(() => { try { old.socket.destroy(); } catch {} }, 150)
             .unref?.();
         }
-        if (this.inputConns.size)
+        if (superseded)
           this.addLog("bridge",
-            `superseded ${this.inputConns.size} older viewer(s); single session`);
+            `superseded ${superseded} older viewer(s); single session`);
         this.inputConns.add(conn);
         this.viewers = this.inputConns.size;
         this.requestKeyframe(true);
@@ -797,7 +813,15 @@ export class SkyWayBridge {
       startDue = now;
       this.requestKeyframe();
     }
-    const spanMs = Math.max(1, bytes * 8 / 96_000);
+    // 24Mbps, not 96 (2026-12-25 log-measured): at 96Mbps each AU hit
+    // the Singapore->phone path as an instant burst; viewer lost
+    // ~10% of packets (lost+1100/10s), fps 1-24, freeze 30, audio JB
+    // 1.4s, while the stream itself averages only ~6Mbps (peak 9.4).
+    // Burst loss, not sustained bandwidth. 24Mbps is >2.5x the peak
+    // stream rate, so the queue drains between frames; a 272KB
+    // keyframe serializes in ~91ms and the 100ms cap above discards
+    // queued deltas (never gates the GOP) if it ever backs up.
+    const spanMs = Math.max(1, bytes * 8 / 24_000);
     packets.forEach((p, i) => {
       this.stampPlayout(p, "video");
       this.paceQueue.push({ p, due: startDue + spanMs * i / packets.length });

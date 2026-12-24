@@ -554,17 +554,32 @@ function setStatus(){statusEl.textContent=skyState+
   (videoEl.videoWidth?` ${videoEl.videoWidth}x${videoEl.videoHeight}`:"")+
   (inputRtt!==null?` 入力RTT${inputRtt}ms`:"")+
   (viewerJb!==null?` JB${viewerJb}ms`:"");}
+let lastFrameAt=Date.now(),stallReloaded=false;
 setInterval(()=>{ /* fps from playback quality; stall detector */
   const q=videoEl.getVideoPlaybackQuality&&videoEl.getVideoPlaybackQuality();
   if(q){const f=q.totalVideoFrames-framesSeen;framesSeen=q.totalVideoFrames;
+    if(f>0)lastFrameAt=Date.now();
     if(skyState.startsWith("映像受信中"))skyState=`映像受信中 ${f}fps`;}
+  /* Stall recovery: frames stopped but page alive (subscription died
+     silently). Ask for IDR at 4s; reload at 10s instead of sitting on
+     a frozen frame / 再接続待ち until manual reload. */
+  const stall=Date.now()-lastFrameAt;
+  if(window.__orbitGotVideo&&!window.__orbitDead&&stall>4000)
+    send({type:"request_keyframe"});
+  if(window.__orbitGotVideo&&!window.__orbitDead&&!stallReloaded&&stall>10000){
+    stallReloaded=true;skyState="映像停止 — 再接続中…";setStatus();
+    setTimeout(()=>location.reload(),500);}
   setStatus();},1000);
 function connectInput(){
   const proto=location.protocol==="https:"?"wss:":"ws:";
-  const ws=new WebSocket(`${proto}//${location.host}/relay/input/ws`);
+  const ws=new WebSocket(`${proto}//${location.host}/relay/input/ws?session=${_session}`);
   _ws=ws;
   ws.onmessage=ev=>{try{const m=JSON.parse(ev.data);
     if(m.type==="superseded"){
+      /* Only the CURRENT socket may stop this tab. A supersede notice
+         arriving on a stale socket (our own reconnect replaced it)
+         used to kill the live viewer: PS5映像が切れました loop. */
+      if(ws!==_ws)return;
       stopViewer("新しいタブへ切り替わりました — このタブは停止中");return;}
     if(m.type==="pong"&&m.ts){const r=Date.now()-m.ts;
       inputRtt=inputRtt===null?r:Math.round(inputRtt*0.7+r*0.3);}}catch(_){}};
@@ -649,6 +664,16 @@ setInterval(()=>{const g=navigator.getGamepads&&navigator.getGamepads()[0];if(!g
       const room=await SkyWayRoom.FindOrCreate(context,{type:"p2p",name:t.room});
       const me=await room.join({name:t.member});
       window.__skyMe=me;window.__skyCtx=context;
+      /* Self-recovery: a fatal SkyWay error or forced leave used to
+         strand the viewer on 再接続待ち forever (no rejoin path).
+         Reload once; the single-tab guard hands ownership to the
+         reloaded tab. Guard against reload loops when PS5 is off:
+         only auto-reload if video was received at least once. */
+      const recover=why=>{if(window.__orbitDead||!window.__orbitGotVideo)return;
+        skyState="再接続中… ("+why+")";setStatus();
+        setTimeout(()=>location.reload(),1000);};
+      try{context.onFatalError.add(()=>recover("fatal"));}catch(_){}
+      try{me.onLeft.add(()=>recover("left"));}catch(_){}
       if(window.__orbitDead){try{await me.leave();}catch(_){}return;}
       skyState=`SkyWay接続 ${t.room} — PS5映像待ち`;setStatus();
       const subscribed=new Set();
@@ -660,6 +685,7 @@ setInterval(()=>{const g=navigator.getGamepads&&navigator.getGamepads()[0];if(!g
           if(pub.contentType==="video"){
             stream.attach(videoEl);
             videoEl.play().catch(()=>{});
+            window.__orbitGotVideo=true;
             skyState="映像受信中";setStatus();
             send({type:"request_keyframe"});
           }else if(pub.contentType==="audio"){
