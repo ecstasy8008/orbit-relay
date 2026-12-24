@@ -249,13 +249,16 @@ export class SkyWayBridge {
   static errDetail(e) {
     const parts = [];
     let cur = e, depth = 0;
-    while (cur && depth++ < 4) {
+    while (cur && depth++ < 6) {
       const name = cur.name && cur.name !== "Error" ? cur.name : null;
       const detail = cur.info?.detail || cur.detail || null;
       const msg = cur.message && cur.message !== name ? cur.message : null;
       const seg = [name, detail, msg].filter(Boolean).join(": ");
       if (seg && !parts.includes(seg)) parts.push(seg);
-      cur = cur.error || cur.cause;
+      // Room publish wraps the inner SkyWayError as `info`, not `error`.
+      cur = cur.error || cur.cause ||
+        (cur.info && typeof cur.info === "object" && cur.info !== cur &&
+         (cur.info.info || cur.info.error) ? cur.info : null);
     }
     return (parts.join(" <- ") || String(e)).slice(0, 400);
   }
@@ -314,9 +317,13 @@ export class SkyWayBridge {
         }
       });
       stage("publish-video");
+      // maxSubscribers must not exceed the token's maxSubscribersLimit (4
+      // in server.mjs issueToken). The SDK default is 10, and SFU
+      // startForwarding with 10 > limit 4 fails as a bare "internal".
       await me.publish(new LocalVideoStream(videoTrack), {
         codecCapabilities: [{ mimeType: "video/h264" }],
         encodings: [{ maxBitrate: 15_000_000, maxFramerate: 60 }],
+        maxSubscribers: 4,
         metadata: JSON.stringify({ type: "ps5", source: "orbit-bridge" }),
       });
       // Audio/data publish failures must not kill the video join: publish
@@ -325,6 +332,7 @@ export class SkyWayBridge {
       const publishAudio = async () => {
         await me.publish(new LocalAudioStream(audioTrack), {
           codecCapabilities: [{ mimeType: "audio/opus" }],
+          maxSubscribers: 4, // token maxSubscribersLimit; SDK default 10 fails
         });
         this.audioPublished = true; this.audioError = null;
         this.log("[bridge] SkyWay audio published");
