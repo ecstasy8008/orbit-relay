@@ -1,0 +1,96 @@
+<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>ORBIT SkyWay Viewer</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100dvh;background:#000;color:#eee;font-family:sans-serif;overflow:hidden;touch-action:none;user-select:none}
+#video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#111}
+#status{position:fixed;top:.4rem;left:50%;transform:translateX(-50%);z-index:9;background:rgba(0,0,0,.55);
+ color:#cfc;font-size:.72rem;padding:.15rem .6rem;border-radius:999px;white-space:nowrap;max-width:96vw;overflow:hidden;text-overflow:ellipsis}
+button.ctl{position:fixed;z-index:5;background:rgba(255,255,255,.13);color:#fff;border:1px solid rgba(255,255,255,.25);
+ border-radius:50%;width:56px;height:56px;font-size:.8rem;touch-action:none}
+button.ctl.on{background:rgba(255,255,255,.53)}
+.small{width:44px;height:44px;font-size:.62rem}
+#fs{position:fixed;bottom:.5rem;left:50%;transform:translateX(-50%);z-index:9;background:rgba(28,28,28,.6);
+ color:#ffd75e;border:1px solid #c9a227;border-radius:999px;padding:.3rem .9rem}
+.stick{position:fixed;bottom:70px;width:110px;height:110px;border-radius:50%;border:1px solid rgba(255,255,255,.3);
+ background:rgba(255,255,255,.07);z-index:4;touch-action:none}
+.stick i{position:absolute;left:35px;top:35px;width:40px;height:40px;border-radius:50%;background:rgba(255,255,255,.35)}
+#ls{left:18px}#rs{right:18px}
+</style></head><body>
+<video id="video" autoplay playsinline></video><audio id="audio" autoplay></audio>
+<div id="status">接続中…</div><button id="fs">全画面</button>
+<div class="stick" id="ls"><i></i></div><div class="stick" id="rs"><i></i></div>
+<script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/room@2.5.2/dist/skyway_room-2.5.2.js"></script>
+<script>
+const $=s=>document.querySelector(s), status=t=>$("#status").textContent=t;
+let dataStream=null;
+const send=ev=>{try{dataStream&&dataStream.write(JSON.stringify({events:[ev]}))}catch(e){}};
+const neutral=()=>{send({type:"neutral"});send({type:"left_stick",x:0,y:0});send({type:"right_stick",x:0,y:0})};
+addEventListener("blur",neutral);document.addEventListener("visibilitychange",()=>document.hidden&&neutral());
+addEventListener("pagehide",neutral);
+// buttons: [name,label,css]
+const BTNS=[["l2","L2","top:8px;left:8px"],["l1","L1","top:70px;left:14px"],
+["create","Create","top:8px;left:76px"],["options","Opt","top:8px;right:76px"],
+["r1","R1","top:70px;right:14px"],["r2","R2","top:8px;right:8px"],
+["up","▲","bottom:205px;left:64px"],["down","▼","bottom:95px;left:64px"],
+["left","◀","bottom:150px;left:9px"],["right","▶","bottom:150px;left:119px"],
+["triangle","△","bottom:205px;right:64px"],["cross","✕","bottom:95px;right:64px"],
+["square","□","bottom:150px;right:119px"],["circle","○","bottom:150px;right:9px"],
+["ps","PS","bottom:8px;left:calc(50% - 80px)"],["touchpad","TP","bottom:8px;right:calc(50% - 80px)"],
+["l3","L3","bottom:185px;left:150px"],["r3","R3","bottom:185px;right:150px"]];
+for(const[name,label,css]of BTNS){const b=document.createElement("button");
+ b.className="ctl"+(label.length>2?" small":"");b.textContent=label;b.style.cssText=css;document.body.append(b);
+ const dn=e=>{e.preventDefault();b.classList.add("on");send({type:"button",name,state:"down",ts:Date.now()})};
+ const up=e=>{e.preventDefault();b.classList.remove("on");send({type:"button",name,state:"up",ts:Date.now()})};
+ b.addEventListener("pointerdown",dn);b.addEventListener("pointerup",up);
+ b.addEventListener("pointercancel",up);b.addEventListener("pointerleave",e=>b.classList.contains("on")&&up(e));}
+// sticks
+for(const[id,type]of[["#ls","left_stick"],["#rs","right_stick"]]){const el=$(id),knob=el.firstElementChild;let pid=null;
+ const move=e=>{const r=el.getBoundingClientRect();let x=(e.clientX-r.left)/r.width*2-1,y=(e.clientY-r.top)/r.height*2-1;
+  const m=Math.hypot(x,y);if(m>1){x/=m;y/=m}if(Math.hypot(x,y)<.15){x=0;y=0}
+  knob.style.transform=`translate(${x*35}px,${y*35}px)`;
+  send({type,x:Math.round(x*1000)/1000,y:Math.round(y*1000)/1000})};
+ el.addEventListener("pointerdown",e=>{pid=e.pointerId;el.setPointerCapture(pid);move(e)});
+ el.addEventListener("pointermove",e=>e.pointerId===pid&&move(e));
+ const end=e=>{if(e.pointerId!==pid)return;pid=null;knob.style.transform="";send({type,x:0,y:0})};
+ el.addEventListener("pointerup",end);el.addEventListener("pointercancel",end);}
+// keyboard + physical gamepad
+const KEY={ArrowUp:"up",ArrowDown:"down",ArrowLeft:"left",ArrowRight:"right",Enter:"cross",
+ Escape:"circle",KeyQ:"l1",KeyE:"r1",Digit1:"l2",Digit3:"r2",KeyW:"triangle",KeyA:"square",KeyS:"cross",KeyD:"circle"};
+addEventListener("keydown",e=>{if(e.repeat||!KEY[e.code])return;send({type:"button",name:KEY[e.code],state:"down",ts:Date.now()})});
+addEventListener("keyup",e=>{if(KEY[e.code])send({type:"button",name:KEY[e.code],state:"up",ts:Date.now()})});
+const GP=["cross","circle","square","triangle","l1","r1","l2","r2","create","options","l3","r3","up","down","left","right","ps"];
+let gpPrev=[],gpAxes=[0,0,0,0];
+setInterval(()=>{const g=navigator.getGamepads?.()[0];if(!g)return;
+ g.buttons.forEach((b,i)=>{const p=!!b.pressed;if(p!==gpPrev[i]&&GP[i])send({type:"button",name:GP[i],state:p?"down":"up",ts:Date.now()});gpPrev[i]=p});
+ const ax=g.axes.slice(0,4).map(v=>Math.abs(v)<.15?0:Math.round(v*1000)/1000);
+ if(ax.some((v,i)=>Math.abs(v-gpAxes[i])>.02)){send({type:"left_stick",x:ax[0],y:ax[1]});
+  send({type:"right_stick",x:ax[2],y:ax[3]});gpAxes=ax}},16);
+$("#fs").onclick=async()=>{try{await document.documentElement.requestFullscreen();
+ await screen.orientation?.lock?.("landscape")}catch(e){} $("#fs").style.display="none"};
+document.body.addEventListener("pointerdown",()=>{$("#video").play().catch(()=>{});$("#audio").play().catch(()=>{})},{once:true});
+
+(async()=>{try{
+ const r=await fetch("/skyway/token?role=viewer");const t=await r.json();
+ if(!t.ok)throw new Error(t.error||"token failed");
+ const {SkyWayContext,SkyWayRoom,SkyWayStreamFactory}=skyway_room;
+ const context=await SkyWayContext.Create(t.token);
+ const room=await SkyWayRoom.FindOrCreate(context,{type:"sfu",name:t.room});
+ const me=await room.join({name:t.member});
+ dataStream=await SkyWayStreamFactory.createDataStream({ordered:false,maxRetransmits:0});
+ await me.publish(dataStream);
+ status(`SkyWay接続 ${t.room} — PS5映像待ち`);
+ setInterval(()=>send({type:"heartbeat",ts:Date.now()}),1000);
+ const subscribe=async pub=>{
+  if(pub.publisher.id===me.id)return;
+  const {stream}=await me.subscribe(pub.id);
+  if(pub.contentType==="video"){stream.attach($("#video"));status(`映像受信中 ${t.room}`)}
+  else if(pub.contentType==="audio")stream.attach($("#audio"));
+  else if(pub.contentType==="data")stream.onData.add(d=>console.log("remote data",d));
+ };
+ for(const pub of room.publications)subscribe(pub).catch(e=>console.warn(e));
+ room.onStreamPublished.add(e=>subscribe(e.publication).catch(err=>console.warn(err)));
+ room.onStreamUnpublished.add(()=>status("PS5映像が切れました — 再接続待ち"));
+}catch(e){status("エラー: "+e.message);console.error(e)}})();
+</script></body></html>

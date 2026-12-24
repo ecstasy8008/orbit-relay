@@ -1,0 +1,73 @@
+// SkyWay SFU viewer/token server for ORBIT PS5 browser relay.
+// Node stdlib only. Secret stays server-side (env), never sent to browser.
+// Env: SKYWAY_APP_ID, SKYWAY_SECRET_KEY (or SKYWAY_SECRET), PORT
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 18792);
+const APP_ID = process.env.SKYWAY_APP_ID || "";
+const SECRET = process.env.SKYWAY_SECRET_KEY || process.env.SKYWAY_SECRET || "";
+const ROOM_PREFIX = process.env.SKYWAY_ROOM_PREFIX || "orbit-ps5";
+
+export function roomName(now = new Date()) {
+  // Room expires 7 days after creation; date-stamped name avoids stale rooms.
+  const jst = new Date(now.getTime() + 9 * 3600e3);
+  const d = jst.toISOString().slice(0, 10).replaceAll("-", "");
+  return `${ROOM_PREFIX}-${d}`;
+}
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+
+export function issueToken(role, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!APP_ID || !SECRET) return null;
+  const member = `${role}-${crypto.randomBytes(3).toString("hex")}`;
+  const room = roomName(new Date(nowSec * 1000));
+  const payload = {
+    jti: crypto.randomUUID(), iat: nowSec, exp: nowSec + 3600, version: 3,
+    scope: {
+      appId: APP_ID,
+      turn: { enabled: true },
+      rooms: [{
+        name: room, methods: ["create"],
+        member: { name: member, methods: ["publish", "subscribe", "updateMetadata"] },
+        sfu: { enabled: true, maxSubscribersLimit: 4 },
+      }],
+    },
+  };
+  const head = b64u({ alg: "HS256", typ: "JWT" });
+  const body = b64u(payload);
+  const sig = crypto.createHmac("sha256", SECRET).update(`${head}.${body}`).digest("base64url");
+  return { token: `${head}.${body}.${sig}`, room, member, expiresAt: payload.exp };
+}
+
+const pages = { "/": "viewer.html", "/viewer": "viewer.html", "/publisher": "publisher.html" };
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://x");
+  const json = (code, obj) => {
+    res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify(obj));
+  };
+  if (url.pathname === "/skyway/health")
+    return json(200, { ok: true, configured: !!(APP_ID && SECRET), room: roomName() });
+  if (url.pathname === "/skyway/token") {
+    const role = url.searchParams.get("role") === "publisher" ? "ps5" : "viewer";
+    const t = issueToken(role);
+    if (!t) return json(503, { ok: false, error: "SKYWAY_APP_ID / SKYWAY_SECRET_KEY not set" });
+    return json(200, { ok: true, ...t });
+  }
+  const file = pages[url.pathname];
+  if (file) {
+    try {
+      const html = fs.readFileSync(path.join(dir, file));
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      return res.end(html);
+    } catch { return json(500, { ok: false, error: "page missing" }); }
+  }
+  json(404, { ok: false });
+});
+if (import.meta.url === `file://${process.argv[1]}`)
+  server.listen(PORT, "0.0.0.0", () => console.log(`skyway viewer :${PORT} configured=${!!(APP_ID && SECRET)} room=${roomName()}`));
+export { server };

@@ -1,0 +1,1 @@
+{"name":"orbit-skyway-viewer","private":true,"type":"module","engines":{"node":">=20"},"scripts":{"start":"node server.mjs","test":"node test.mjs"}}

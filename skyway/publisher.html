@@ -1,0 +1,45 @@
+<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ORBIT SkyWay Publisher (test)</title>
+<style>body{background:#111;color:#eee;font-family:sans-serif;margin:1rem}canvas{width:min(96vw,960px);aspect-ratio:16/9;background:#000}
+pre{background:#000;padding:.6rem;height:10rem;overflow:auto;font-size:.75rem}button{padding:.5rem 1rem;margin:.3rem}</style>
+</head><body><h3>SkyWay publisher テスト（PS5 publisher代替・遅延実測用）</h3>
+<div id="status">未接続</div>
+<button id="test">テスト映像を配信</button><button id="screen">画面共有を配信</button>
+<canvas id="cv" width="1280" height="720"></canvas><pre id="log"></pre>
+<script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/room@2.5.2/dist/skyway_room-2.5.2.js"></script>
+<script>
+const $=s=>document.querySelector(s),log=m=>{$("#log").textContent+=m+"\n";$("#log").scrollTop=1e9};
+const cv=$("#cv"),ctx=cv.getContext("2d");let frame=0;
+(function draw(){requestAnimationFrame(draw);frame++;
+ ctx.fillStyle="#123";ctx.fillRect(0,0,1280,720);
+ ctx.fillStyle="#ffd75e";ctx.font="bold 90px sans-serif";
+ ctx.fillText(new Date().toLocaleTimeString("ja-JP",{hour12:false})+"."+String(Date.now()%1000).padStart(3,"0"),180,330);
+ ctx.font="48px sans-serif";ctx.fillText("frame "+frame,180,430);
+ ctx.fillStyle=frame%60<30?"#f44":"#4f4";ctx.fillRect((frame*12)%1200,540,80,80)})();
+async function publish(stream){
+ const t=await(await fetch("/skyway/token?role=publisher")).json();
+ if(!t.ok)throw new Error(t.error);
+ const {SkyWayContext,SkyWayRoom,SkyWayStreamFactory,LocalVideoStream,LocalAudioStream}=skyway_room;
+ const context=await SkyWayContext.Create(t.token);
+ const room=await SkyWayRoom.FindOrCreate(context,{type:"sfu",name:t.room});
+ const me=await room.join({name:t.member});
+ const vtrack=stream.getVideoTracks()[0];
+ if(vtrack){const vs=new LocalVideoStream(vtrack);
+   try{await me.publish(vs,{encodings:[{maxBitrate:15_000_000,maxFramerate:60}]})}
+   catch(e){log("encoding指定失敗、既定で再試行 "+e.message);await me.publish(vs)}}
+ const atrack=stream.getAudioTracks()[0];
+ if(atrack)await me.publish(new LocalAudioStream(atrack));
+ const data=await SkyWayStreamFactory.createDataStream({ordered:false,maxRetransmits:0});
+ await me.publish(data);
+ const sub=async pub=>{if(pub.publisher.id===me.id||pub.contentType!=="data")return;
+   const {stream:s}=await me.subscribe(pub.id);
+   s.onData.add(d=>log("input "+(typeof d==="string"?d:JSON.stringify(d))))};
+ for(const p of room.publications)sub(p).catch(e=>log(e.message));
+ room.onStreamPublished.add(e=>sub(e.publication).catch(err=>log(err.message)));
+ $("#status").textContent="配信中 "+t.room;log("published "+t.room+" member "+t.member);
+}
+$("#test").onclick=()=>publish(cv.captureStream(60)).catch(e=>{$("#status").textContent="エラー "+e.message;log(e.stack)});
+$("#screen").onclick=async()=>{try{publish(await navigator.mediaDevices.getDisplayMedia(
+ {video:{frameRate:60},audio:true}))}catch(e){log(e.message)}};
+</script></body></html>

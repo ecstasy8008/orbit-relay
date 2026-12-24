@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: orbit-skyway
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node server.mjs
+    healthCheckPath: /skyway/health
+    envVars:
+      - key: SKYWAY_APP_ID
+        sync: false
+      - key: SKYWAY_SECRET_KEY
+        sync: false
