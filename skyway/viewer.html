@@ -81,7 +81,7 @@ height:calc(48*var(--dp));padding:calc(8*var(--dp));z-index:25}
 .stickhandle{width:calc(64*var(--dp));height:calc(64*var(--dp));background:var(--pressed)}
 </style></head><body>
 <div id="stage">
-<video id="screen-h264" autoplay playsinline muted aria-label="PS5 screen"></video><audio id="remote-audio" autoplay></audio>
+<video id="screen-h264" autoplay playsinline muted disablepictureinpicture aria-label="PS5 screen"></video><audio id="remote-audio" autoplay></audio>
 <div id="status">接続中…</div>
 <div id="rotate-hint">端末を横向きにしてください</div>
 <button id="btn-fullscreen" aria-label="fullscreen landscape">⛶ 全画面・横画面</button>
@@ -112,7 +112,12 @@ height:calc(48*var(--dp));padding:calc(8*var(--dp));z-index:25}
    jitter buffer to zero (default adaptive buffering adds hundreds of
    ms and turns bursts into slideshow). Must run before the SDK. */
 (function(){const Orig=window.RTCPeerConnection;if(!Orig)return;
-function Patched(...a){const pc=new Orig(...a);
+window.__orbitPcs=[];
+window.__pinJitter=function(){for(const pc of window.__orbitPcs)
+  for(const r of pc.getReceivers?pc.getReceivers():[])try{
+    r.jitterBufferTarget=0;
+    if("playoutDelayHint" in r)r.playoutDelayHint=0;}catch(_){}};
+function Patched(...a){const pc=new Orig(...a);window.__orbitPcs.push(pc);
  pc.addEventListener("track",e=>{try{
    if(e.receiver){e.receiver.jitterBufferTarget=0;
      if("playoutDelayHint" in e.receiver)e.receiver.playoutDelayHint=0;}
@@ -522,6 +527,16 @@ const statusEl=document.getElementById("status");
    tab subscribes another 15Mbps video + audio copy and floods input,
    which is direct congestion latency + audio starvation on the phone.
    Newest tab wins; older tabs leave SkyWay, close input, and stop. */
+function stopViewer(reason){
+  if(window.__orbitDead)return;window.__orbitDead=true;
+  skyState=reason;setStatus();
+  try{_ws&&_ws.close();}catch(_){}
+  try{window.__skyMe&&window.__skyMe.leave();}catch(_){}
+  try{window.__skyCtx&&window.__skyCtx.dispose();}catch(_){}
+  const v=document.getElementById("screen-h264"),
+        a=document.getElementById("remote-audio");
+  if(v){v.pause();v.srcObject=null;}
+  if(a){a.pause();a.srcObject=null;}}
 const _tabId=Math.random().toString(36).slice(2);
 try{localStorage.setItem("orbit-viewer-owner",
   JSON.stringify({id:_tabId,ts:Date.now()}));}catch(_){}
@@ -530,22 +545,15 @@ setInterval(()=>{try{
   if(!window.__orbitDead&&o&&o.id===_tabId){
     o.ts=Date.now();localStorage.setItem("orbit-viewer-owner",JSON.stringify(o));
   }else if(!window.__orbitDead&&o&&o.id!==_tabId&&Date.now()-o.ts<5000){
-    window.__orbitDead=true;
-    skyState="別タブで開いています — このタブは停止中（再読込で切替）";setStatus();
-    try{_ws&&_ws.close();}catch(_){}
-    try{window.__skyMe&&window.__skyMe.leave();}catch(_){}
-    try{window.__skyCtx&&window.__skyCtx.dispose();}catch(_){}
-    const v=document.getElementById("screen-h264"),
-          a=document.getElementById("remote-audio");
-    if(v){v.pause();v.srcObject=null;}
-    if(a){a.pause();a.srcObject=null;}
+    stopViewer("別タブで開いています — このタブは停止中（再読込で切替）");
   }}catch(_){}},1000);
 const videoEl=document.getElementById("screen-h264");
 const audioEl=document.getElementById("remote-audio");
-let skyState="接続中…",framesSeen=0,inputRtt=null;
+let skyState="接続中…",framesSeen=0,inputRtt=null,viewerJb=null;
 function setStatus(){statusEl.textContent=skyState+
   (videoEl.videoWidth?` ${videoEl.videoWidth}x${videoEl.videoHeight}`:"")+
-  (inputRtt!==null?` 入力RTT${inputRtt}ms`:"");}
+  (inputRtt!==null?` 入力RTT${inputRtt}ms`:"")+
+  (viewerJb!==null?` JB${viewerJb}ms`:"");}
 setInterval(()=>{ /* fps from playback quality; stall detector */
   const q=videoEl.getVideoPlaybackQuality&&videoEl.getVideoPlaybackQuality();
   if(q){const f=q.totalVideoFrames-framesSeen;framesSeen=q.totalVideoFrames;
@@ -556,11 +564,41 @@ function connectInput(){
   const ws=new WebSocket(`${proto}//${location.host}/relay/input/ws`);
   _ws=ws;
   ws.onmessage=ev=>{try{const m=JSON.parse(ev.data);
+    if(m.type==="superseded"){
+      stopViewer("新しいタブへ切り替わりました — このタブは停止中");return;}
     if(m.type==="pong"&&m.ts){const r=Date.now()-m.ts;
       inputRtt=inputRtt===null?r:Math.round(inputRtt*0.7+r*0.3);}}catch(_){}};
   ws.onopen=()=>{const ping=()=>{if(ws.readyState===1)
       ws.send(JSON.stringify({type:"ping",ts:Date.now()}));};
-    ping();const iv=setInterval(()=>{if(ws.readyState!==1){clearInterval(iv);return;}ping();},1000);};
+    ping();const iv=setInterval(()=>{if(ws.readyState!==1){clearInterval(iv);return;}ping();},1000);
+    /* Viewer-side latency evidence for /skyway/log: jitter-buffer
+       delay actually applied by the browser, freezes, loss, decoded
+       fps. Without this, "one tempo late" cannot be split into
+       network vs playout buffering. */
+    let prev=null;
+    const siv=setInterval(async()=>{
+      if(ws.readyState!==1||window.__orbitDead){clearInterval(siv);return;}
+      try{window.__pinJitter&&window.__pinJitter();
+        let jbDelay=0,jbCount=0,freeze=0,lost=0,decoded=0;
+        for(const pc of window.__orbitPcs||[]){
+          const st=await pc.getStats();
+          st.forEach(r=>{if(r.type==="inbound-rtp"&&
+              (r.kind==="video"||r.mediaType==="video")){
+            jbDelay+=r.jitterBufferDelay||0;
+            jbCount+=r.jitterBufferEmittedCount||0;
+            freeze+=r.freezeCount||0;lost+=r.packetsLost||0;
+            decoded+=r.framesDecoded||0;}});}
+        let jitterMs=null,fps=null;
+        if(prev&&jbCount>prev.jbCount)
+          jitterMs=Math.round((jbDelay-prev.jbDelay)/
+            (jbCount-prev.jbCount)*1000);
+        if(prev&&decoded>=prev.decoded)
+          fps=Math.round((decoded-prev.decoded)/5);
+        prev={jbDelay,jbCount,decoded};
+        if(jitterMs!==null)viewerJb=jitterMs;
+        send({type:"viewer_stats",jitterMs,rttMs:inputRtt,fps,
+          freeze,lost});
+      }catch(_){}},5000);};
   ws.onclose=()=>{if(_ws===ws)_ws=null;if(!window.__orbitDead)setTimeout(connectInput,1000);};
   ws.onerror=()=>{try{ws.close();}catch(_){}};
 }

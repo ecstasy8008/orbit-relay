@@ -131,7 +131,10 @@ export class SkyWayBridge {
     this.stats = { videoAu: 0, videoDropped: 0, audioBlocks: 0,
       rtpPackets: 0, inputEvents: 0, keyframeRequests: 0, pli: 0,
       staleDropped: 0, batchRecords: 0, batchSpanMs: 0, pacerDropped: 0,
-      audioPeak: 0, audioSilentBlocks: 0, inputLegMs: null, inputLegMaxMs: 0 };
+      audioPeak: 0, audioSilentBlocks: 0, inputLegMs: null, inputLegMaxMs: 0,
+      viewerJitterMs: null, viewerFreeze: 0, viewerLost: 0,
+      viewerRttMs: null, viewerFps: null, supersededViewers: 0 };
+    this.inputConns = new Set(); // live viewer input sockets (newest wins)
     this.paceQueue = []; // {packet, due} RTP pacer (burst smoothing)
     this.paceNextDue = 0;
     this.paceTimer = null;
@@ -296,13 +299,34 @@ export class SkyWayBridge {
         // policy, same as the WS relay). No token: browsers cannot set
         // headers on WebSocket, and the viewer page itself is the gate.
         const conn = wsAccept(req, socket); if (!conn) return;
-        this.viewers = (this.viewers || 0) + 1;
+        // Single-session enforcement (Chiaki knowhow, 2026-12-25): one
+        // Remote Play session, one stream. Health showed viewers=2
+        // again during the latency test -- the viewer's localStorage
+        // guard cannot run in a background/throttled tab, so each extra
+        // tab kept subscribing another 15Mbps SFU copy and congested
+        // the phone link. Newest input socket wins server-side: older
+        // viewers are told to stop (leave SkyWay, drop media) and their
+        // input is ignored from here on.
+        for (const old of this.inputConns) {
+          old.superseded = true;
+          this.stats.supersededViewers++;
+          sendFrame(old, 1, Buffer.from(JSON.stringify(
+            { type: "superseded" })));
+          setTimeout(() => { try { old.socket.destroy(); } catch {} }, 150)
+            .unref?.();
+        }
+        if (this.inputConns.size)
+          this.addLog("bridge",
+            `superseded ${this.inputConns.size} older viewer(s); single session`);
+        this.inputConns.add(conn);
+        this.viewers = this.inputConns.size;
         this.requestKeyframe(true);
         conn.onmessage = (op, msg) => {
           if (op === 1) this.onViewerData(msg.toString(), conn);
         };
         conn.onclose = () => {
-          this.viewers = Math.max(0, (this.viewers || 1) - 1);
+          this.inputConns.delete(conn);
+          this.viewers = this.inputConns.size;
           if (!this.viewers) { // last viewer gone: no ghost input
             this.deliver([{ type: "neutral" }]);
             if (this.owner === "browser") this.setOwner(null);
@@ -353,7 +377,10 @@ export class SkyWayBridge {
             `videoAu+${d("videoAu")} dropped+${d("videoDropped")} ` +
             `audio+${d("audioBlocks")} audioPeak=${st.audioPeak} ` +
             `rtp+${d("rtpPackets")} input+${d("inputEvents")} ` +
-            `viewers=${this.viewers || 0} owner=${this.owner}`);
+            `viewers=${this.viewers || 0} owner=${this.owner} ` +
+            `viewerJB=${st.viewerJitterMs}ms viewerRTT=${st.viewerRttMs}ms ` +
+            `viewerFps=${st.viewerFps} freeze=${st.viewerFreeze} ` +
+            `lost=${st.viewerLost}`);
         }
         this._snap = { ...st };
       } else if (this.senderLastAt && !this._silenceLogged &&
@@ -494,7 +521,9 @@ export class SkyWayBridge {
         { maxPayloadSize: 1200, payloadType: 96, ssrc: 0x50533556 });
       const require = createRequire(import.meta.url);
       const OpusScript = require("opusscript");
-      this.opus = new OpusScript(48000, 2, OpusScript.Application.AUDIO);
+      // Chiaki/RP audio is low-delay Opus; AUDIO mode adds lookahead.
+      this.opus = new OpusScript(48000, 2,
+        OpusScript.Application.RESTRICTED_LOWDELAY);
       try { this.opus.setBitrate(128000); } catch {}
       this.skyway = { context, room, me, videoTrack, audioTrack,
         roomName: t.room };
@@ -532,6 +561,16 @@ export class SkyWayBridge {
     const events = Array.isArray(ev?.events) ? ev.events : [ev];
     for (const e of events) {
       if (!e || typeof e !== "object") continue;
+      if (conn?.superseded) continue; // stale tab: no ghost input
+      if (e.type === "viewer_stats") {
+        const num = (v) => Number.isFinite(v) ? Math.round(v) : null;
+        this.stats.viewerJitterMs = num(e.jitterMs);
+        this.stats.viewerRttMs = num(e.rttMs);
+        this.stats.viewerFps = num(e.fps);
+        this.stats.viewerFreeze = num(e.freeze) ?? this.stats.viewerFreeze;
+        this.stats.viewerLost = num(e.lost) ?? this.stats.viewerLost;
+        continue;
+      }
       if (e.type === "ping") {
         // Input-path RTT probe: viewer stamps ts, we echo instantly.
         // This leg (viewer<->bridge) is half the input path; the
@@ -607,9 +646,11 @@ export class SkyWayBridge {
       this.nextVideoTs = Math.floor(now * 90);
     const ts = this.nextVideoTs >>> 0;
     const aheadMs = this.nextVideoTs / 90 - now;
-    // Extreme-latency catch-up (2026-12-25): compress harder and
-    // earlier so the virtual clock never sits >~50ms ahead.
-    this.nextVideoTs += aheadMs > 100 ? 250 : aheadMs > 50 ? 750 : 1500;
+    // Extreme-latency catch-up (2026-12-25, Chiaki knowhow): never let
+    // the virtual clock sit ahead of arrival -- ahead time is playout
+    // delay the viewer will faithfully reproduce. Compress from >8ms.
+    this.nextVideoTs += aheadMs > 50 ? 250 : aheadMs > 25 ? 750
+      : aheadMs > 8 ? 1100 : 1500;
     this.lastVideoArrival = now;
     let packets;
     try { packets = this.packetizer.packetize(data, ts, { isKeyframe: keyframe }); }
@@ -618,10 +659,11 @@ export class SkyWayBridge {
   }
 
   // RTP pacer: batch bursts must not hit the SFU as one instant
-  // mega-burst (loss -> PLI -> freeze). Spread packets at ~48Mbps
-  // (extreme-latency tuning 2026-12-25; was 24Mbps, which added
-  // ~10ms/frame and ~67ms on keyframes); drop a whole AU only if
-  // the queue would delay it >80ms, then resync from an IDR.
+  // mega-burst (loss -> PLI -> freeze). Spread packets at ~96Mbps
+  // (Chiaki knowhow 2026-12-25: RP sends immediately over UDP+FEC and
+  // never queues old frames; 48Mbps still delayed the last packet of
+  // a normal frame ~5ms and a keyframe ~33ms). Drop a whole AU only
+  // if the queue would delay it >80ms, then resync from an IDR.
   pacePackets(packets) {
     const now = Date.now();
     let bytes = 0;
@@ -634,7 +676,7 @@ export class SkyWayBridge {
       this.requestKeyframe();
       return;
     }
-    const spanMs = Math.max(1, bytes * 8 / 48_000);
+    const spanMs = Math.max(1, bytes * 8 / 96_000);
     packets.forEach((p, i) => {
       this.paceQueue.push({ p, due: startDue + spanMs * i / packets.length });
     });
