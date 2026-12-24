@@ -122,9 +122,13 @@ function requestKeyframe() {
 function onSenderRecord(buf) {
   senderLastAt = Date.now();
   if (buf.length < 18) return;
-  const type = buf[4], flags = buf[5], seq = buf.readUInt32BE(6);
-  if (type === 1) h264Seq = seq; else if (type === 2) audioSeq = seq;
+  const type = buf[4], flags = buf[5];
+  // sender encodes seq=0; relay assigns monotonic seq (DO parity)
+  let seq;
+  if (type === 1) seq = ++h264Seq;
+  else if (type === 2) seq = ++audioSeq;
   else return; // keepalive
+  buf.writeUInt32BE(seq >>> 0, 6);
   const keyframe = type === 1 && (flags & 1) !== 0;
   for (const v of viewers) {
     const buffered = v.socket.writableLength;
