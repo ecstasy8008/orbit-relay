@@ -115,7 +115,7 @@ function setOwner(next) {
 }
 function requestKeyframe() {
   const now = Date.now();
-  if (now - lastKfReqAt < 1000) return;
+  if (now - lastKfReqAt < 300) return;
   lastKfReqAt = now;
   deliver([{ type: "request_keyframe" }]);
 }
@@ -134,10 +134,10 @@ function onSenderRecord(buf) {
     const buffered = v.socket.writableLength;
     if (type === 1) {
       if (v.awaitingKeyframe && !keyframe) continue;
-      if (!keyframe && buffered > 256 * 1024) {
+      if (!keyframe && buffered > 96 * 1024) {
         v.awaitingKeyframe = true; requestKeyframe(); continue;
       }
-      if (!keyframe && v.ackVseq !== null && seq - v.ackVseq > 30) {
+      if (!keyframe && v.ackVseq !== null && seq - v.ackVseq > 18) {
         v.awaitingKeyframe = true; requestKeyframe(); continue;
       }
       if (buffered > 2 * 1024 * 1024) { v.socket.destroy(); continue; }
