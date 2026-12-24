@@ -1,0 +1,1 @@
+{"engines":{"node":">=20"},"name":"orbit-alt-relay","private":true,"scripts":{"start":"node relay.mjs"},"type":"module"}

@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: orbit-alt-relay
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: "true"
+    startCommand: node relay.mjs
+    healthCheckPath: /relay/health
+    envVars:
+      - key: RELAY_AGENT_TOKEN
+        sync: false
