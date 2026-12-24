@@ -164,9 +164,18 @@ function onViewerText(v, text) {
   inputReceived++;
   deliver([ev]);
 }
-// owner idle release -> physical controller priority
+// Owner stability: while a viewer page is open, browser ownership
+// is sticky (heartbeat refreshes it) -- idle release caused virtual
+// pad connect/disconnect notification flapping on PS5. Release only
+// 30s after the last viewer disconnects, or on explicit chiaki/
+// release claim. Physical priority resumes once viewer is gone.
+let viewerGoneAt = 0;
 setInterval(() => {
-  if (owner && Date.now() - ownerLastAt > 10000) setOwner(null);
+  if (owner === "browser" && !viewers.size) {
+    if (!viewerGoneAt) viewerGoneAt = Date.now();
+    else if (Date.now() - viewerGoneAt > 30000) { viewerGoneAt = 0; setOwner(null); }
+  } else viewerGoneAt = 0;
+  if (owner === "chiaki" && Date.now() - ownerLastAt > 10000) setOwner(null);
 }, 500).unref();
 
 const server = http.createServer((req, res) => {
@@ -218,7 +227,8 @@ server.on("upgrade", (req, socket) => {
     conn.onmessage = (op, msg) => {
       if (op === 1) onViewerText(conn, msg.toString("utf8")); };
     conn.onclose = () => { viewers.delete(conn);
-      if (!viewers.size && owner === "browser") setOwner(null); };
+      /* no immediate release: WS reconnects must not flap the pad;
+         the 30s grace timer above releases if viewer stays gone */ };
   } else socket.destroy();
 });
 server.listen(PORT, HOST, () =>
