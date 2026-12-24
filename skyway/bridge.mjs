@@ -120,7 +120,12 @@ function sendFrame(conn, op, payload) {
 export class SkyWayBridge {
   constructor({ issueToken, log = console.log }) {
     this.issueToken = issueToken;
-    this.log = log;
+    // PS5 event log ring (2026-12-25 user request): kept on the bridge
+    // (Render) so it survives PS5 power loss and can be checked anytime
+    // at /skyway/log. All bridge log lines + periodic stats snapshots +
+    // sender connect/disconnect/silence are recorded with JST stamps.
+    this.eventLog = [];
+    this.log = (...a) => { const m = a.join(" "); log(m); this.addLog("bridge", m); };
     this.sender = null;
     this.senderLastAt = 0;
     this.stats = { videoAu: 0, videoDropped: 0, audioBlocks: 0,
@@ -153,6 +158,29 @@ export class SkyWayBridge {
     this.dataPublished = false;
   }
 
+  addLog(kind, msg) {
+    const jst = new Date(Date.now() + 9 * 3600e3).toISOString()
+      .replace("T", " ").slice(0, 19);
+    this.eventLog.push({ at: Date.now(), jst, kind,
+      msg: String(msg).slice(0, 500) });
+    if (this.eventLog.length > 2000)
+      this.eventLog.splice(0, this.eventLog.length - 2000);
+  }
+  logText(limit = 500) {
+    const head = [
+      "# ORBIT PS5 log (SkyWay bridge, Render) JST",
+      `# sender_connected=${!!this.sender} mode=${this.senderMode} ` +
+        `skyway_joined=${!!this.skyway} viewers=${this.viewers || 0}`,
+      `# last_sender_at=${this.senderLastAt
+        ? new Date(this.senderLastAt + 9 * 3600e3).toISOString()
+            .replace("T", " ").slice(0, 19) + " JST" : "never"}` +
+        ` silent_sec=${this.senderLastAt
+          ? Math.round((Date.now() - this.senderLastAt) / 1000) : "-"}`,
+      "# stats " + JSON.stringify(this.stats),
+    ];
+    return head.concat(this.eventLog.slice(-limit)
+      .map((e) => `${e.jst} JST [${e.kind}] ${e.msg}`)).join("\n") + "\n";
+  }
   health() {
     return {
       sender_connected: !!this.sender,
@@ -168,6 +196,10 @@ export class SkyWayBridge {
       sender_mode: this.senderMode,
       input_owner: this.owner,
       viewers: this.viewers || 0,
+      log_events: this.eventLog.length,
+      last_sender_at: this.senderLastAt || null,
+      sender_silent_sec: this.senderLastAt
+        ? Math.round((Date.now() - this.senderLastAt) / 1000) : null,
       ...this.stats,
     };
   }
@@ -306,6 +338,33 @@ export class SkyWayBridge {
       if (this.owner && Date.now() - this.ownerLastAt > 3000)
         this.setOwner(null);
     }, 500).unref();
+    // 10s stats snapshot while sender live; silence alarm once per gap
+    // (PS5 power loss shows as disconnect + growing silent_sec in log).
+    this._snap = null; this._silenceLogged = false;
+    setInterval(() => {
+      const silent = this.senderLastAt
+        ? Date.now() - this.senderLastAt : Infinity;
+      if (silent < 2500) {
+        this._silenceLogged = false;
+        const st = this.stats;
+        if (this._snap) {
+          const d = (k) => st[k] - (this._snap[k] || 0);
+          this.addLog("ps5", `live mode=${this.senderMode} ` +
+            `videoAu+${d("videoAu")} dropped+${d("videoDropped")} ` +
+            `audio+${d("audioBlocks")} audioPeak=${st.audioPeak} ` +
+            `rtp+${d("rtpPackets")} input+${d("inputEvents")} ` +
+            `viewers=${this.viewers || 0} owner=${this.owner}`);
+        }
+        this._snap = { ...st };
+      } else if (this.senderLastAt && !this._silenceLogged &&
+                 silent > 10000) {
+        this._silenceLogged = true; this._snap = null;
+        this.addLog("ps5", `SENDER SILENT ${Math.round(silent / 1000)}s ` +
+          `(last mode=${this.senderMode}; PS5 power/Jailbreak/sender down?) ` +
+          `stats=${JSON.stringify(this.stats)}`);
+      }
+    }, 10000).unref();
+    this.addLog("bridge", "bridge started, log at /skyway/log");
   }
 
   // Detailed SkyWay error: SDK errors nest name/info/error chains; the

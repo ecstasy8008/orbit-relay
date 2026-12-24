@@ -56,6 +56,31 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/skyway/health" || url.pathname === "/relay/health")
     return json(200, { ok: true, configured: !!(APP_ID && SECRET),
       room: bridge.skyway?.roomName || roomName(), bridge: bridge.health() });
+  if (url.pathname === "/skyway/log" || url.pathname === "/relay/log") {
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store" });
+    return res.end(bridge.logText(
+      Math.min(2000, Number(url.searchParams.get("n")) || 500)));
+  }
+  if (url.pathname === "/skyway/log.json")
+    return json(200, { ok: true, health: bridge.health(),
+      events: bridge.eventLog.slice(-500) });
+  if (url.pathname === "/relay/ps5log" && req.method === "POST") {
+    // PS5 sender/agent log upload (token-gated): lines are kept in the
+    // same ring so PS5-side log survives PS5 power loss.
+    if (!tokenOk(req.headers["x-agent-token"]))
+      return json(403, { ok: false });
+    const chunks = []; let size = 0;
+    req.on("data", (c) => { size += c.length; if (size <= 262144) chunks.push(c); });
+    req.on("end", () => {
+      const lines = Buffer.concat(chunks).toString()
+        .split(/\r?\n/).filter(Boolean).slice(-200);
+      for (const l of lines) bridge.addLog("ps5-upload", l);
+      json(200, { ok: true, stored: lines.length });
+    });
+    req.on("error", () => json(400, { ok: false }));
+    return;
+  }
   if (url.pathname === "/relay/ingest/batch" && req.method === "POST") {
     if (!tokenOk(req.headers["x-agent-token"]))
       return json(403, { ok: false });
