@@ -137,6 +137,9 @@ export class SkyWayBridge {
     this.audioTs = 0;
     this.audioSeq = 0;
     this.videoTsBase = null;
+    this.senderMode = null; // "ws" | "batch"
+    this.pendingEvents = []; // input piggyback for batch mode
+    this.joinError = null;
   }
 
   health() {
@@ -145,16 +148,44 @@ export class SkyWayBridge {
       sender_state: this.sender && Date.now() - this.senderLastAt < 2500
         ? "live" : "idle",
       skyway_joined: !!this.skyway,
+      join_error: this.joinError,
+      sender_mode: this.senderMode,
       input_owner: this.owner,
       ...this.stats,
     };
   }
 
   deliver(events) {
-    if (!events.length || !this.sender) return;
+    if (!events.length) return;
     for (const e of events)
       if (e.received_ts === undefined) e.received_ts = Date.now();
-    sendFrame(this.sender, 1, Buffer.from(JSON.stringify({ events })));
+    if (this.sender && this.senderMode === "ws")
+      sendFrame(this.sender, 1, Buffer.from(JSON.stringify({ events })));
+    else {
+      this.pendingEvents.push(...events);
+      if (this.pendingEvents.length > 512)
+        this.pendingEvents.splice(0, this.pendingEvents.length - 512);
+    }
+  }
+
+  // POST /relay/ingest/batch fallback (sender https variants):
+  // body = concatenated records [u32 payloadLen][14B hdr][payload].
+  // Returns piggybacked input events for the sender mailbox.
+  ingestBatch(buf) {
+    this.senderMode = "batch";
+    this.senderLastAt = Date.now();
+    if (!this.skyway && !this.joining)
+      this.ensureSkyWay().catch((e) =>
+        this.log("[bridge] SkyWay join failed: " + e.message));
+    let off = 0, n = 0;
+    while (off + 18 <= buf.length) {
+      const len = buf.readUInt32BE(off);
+      if (len > 4_000_000 || off + 18 + len > buf.length) break;
+      this.onRecord(buf.subarray(off, off + 18 + len));
+      off += 18 + len; n++;
+    }
+    const events = this.pendingEvents.splice(0);
+    return { ok: true, records: n, events };
   }
   setOwner(next) {
     if (this.owner === next) { this.ownerLastAt = Date.now(); return; }
@@ -179,6 +210,7 @@ export class SkyWayBridge {
       const conn = wsAccept(req, socket); if (!conn) return;
       if (this.sender && this.sender !== conn) this.sender.socket.destroy();
       this.sender = conn;
+      this.senderMode = "ws";
       this.senderLastAt = Date.now();
       this.awaitingKeyframe = true;
       this.videoTsBase = null;
@@ -284,8 +316,14 @@ export class SkyWayBridge {
       this.requestKeyframe(true);
       return this.skyway;
     })();
-    try { return await this.joining; }
-    finally { this.joining = null; }
+    try {
+      const r = await this.joining;
+      this.joinError = null;
+      return r;
+    } catch (e) {
+      this.joinError = String(e?.message || e).slice(0, 300);
+      throw e;
+    } finally { this.joining = null; }
   }
 
   onViewerData(d) {

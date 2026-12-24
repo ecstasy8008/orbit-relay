@@ -44,7 +44,7 @@ export function issueToken(role, nowSec = Math.floor(Date.now() / 1000), roomOve
   return { token: `${head}.${body}.${sig}`, room, member, expiresAt: payload.exp };
 }
 
-import { SkyWayBridge } from "./bridge.mjs";
+import { SkyWayBridge, tokenOk } from "./bridge.mjs";
 export const bridge = new SkyWayBridge({ issueToken });
 const pages = { "/": "viewer.html", "/viewer": "viewer.html", "/publisher": "publisher.html" };
 const server = http.createServer((req, res) => {
@@ -53,9 +53,19 @@ const server = http.createServer((req, res) => {
     res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(obj));
   };
-  if (url.pathname === "/skyway/health")
+  if (url.pathname === "/skyway/health" || url.pathname === "/relay/health")
     return json(200, { ok: true, configured: !!(APP_ID && SECRET),
       room: bridge.skyway?.roomName || roomName(), bridge: bridge.health() });
+  if (url.pathname === "/relay/ingest/batch" && req.method === "POST") {
+    if (!tokenOk(req.headers["x-agent-token"]))
+      return json(403, { ok: false });
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => { size += c.length; if (size <= 8_000_000) chunks.push(c); });
+    req.on("end", () => json(200, bridge.ingestBatch(Buffer.concat(chunks))));
+    req.on("error", () => json(400, { ok: false }));
+    return;
+  }
   if (url.pathname === "/skyway/token") {
     const role = url.searchParams.get("role") === "publisher" ? "ps5" : "viewer";
     const t = issueToken(role, Math.floor(Date.now() / 1000),
