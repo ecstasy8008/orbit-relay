@@ -720,6 +720,10 @@ export class SkyWayBridge {
     const tsUs = Number(buf.readBigUInt64BE(10));
     const payload = buf.subarray(18);
     if (type === 1) this.onVideo(payload, (flags & 1) !== 0, tsUs);
+    // flags bit1 = raw Opus packet (chiaki_local sender, native RP
+    // audio). Passthrough to RTP: no ADPCM decode / Opus re-encode,
+    // which was pure added latency vs Chiaki itself.
+    else if (type === 2 && (flags & 2)) this.onAudioOpus(payload);
     else if (type === 2) this.onAudio(payload);
   }
 
@@ -845,7 +849,26 @@ export class SkyWayBridge {
     }
   }
 
+  onAudioOpus(packet) {
+    this.stats.audioBlocks++;
+    this.stats.audioMode = "opus-passthrough";
+    if (!this.skyway || packet.length < 1 || packet.length > 1275) return;
+    const { RtpPacket, RtpHeader } = this._werift;
+    const header = new RtpHeader({
+      version: 2, padding: false, extension: false, marker: false,
+      payloadType: 111, sequenceNumber: this.audioSeq++ & 0xffff,
+      timestamp: this.audioTs >>> 0, ssrc: 0x50533541,
+    });
+    // RP/Chiaki opus frame = 480 samples (10ms @48kHz).
+    this.audioTs = (this.audioTs + 480) >>> 0;
+    const rtp = new RtpPacket(header, Buffer.from(packet));
+    this.stampPlayout(rtp, "audio");
+    this.skyway.audioTrack.writeRtp(rtp);
+    this.stats.audioRtp = (this.stats.audioRtp || 0) + 1;
+  }
+
   onAudio(block) {
+    this.stats.audioMode = "adpcm";
     this.stats.audioBlocks++;
     if (!this.skyway || !this.opus) return;
     const pcm = decodeAdpcmBlock(block);
