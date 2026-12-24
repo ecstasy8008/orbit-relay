@@ -21,15 +21,16 @@ export function roomName(now = new Date()) {
 }
 const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 
-export function issueToken(role, nowSec = Math.floor(Date.now() / 1000)) {
+export function issueToken(role, nowSec = Math.floor(Date.now() / 1000), roomOverride = null) {
   if (!APP_ID || !SECRET) return null;
   const member = `${role}-${crypto.randomBytes(3).toString("hex")}`;
-  const room = roomName(new Date(nowSec * 1000));
+  const room = roomOverride || roomName(new Date(nowSec * 1000));
   const payload = {
-    jti: crypto.randomUUID(), iat: nowSec, exp: nowSec + 3600, version: 3,
+    jti: crypto.randomUUID(), iat: nowSec, exp: nowSec + (role === "ps5" ? 43200 : 3600), version: 3,
     scope: {
       appId: APP_ID,
       turn: { enabled: true },
+      analytics: { enabled: false },
       rooms: [{
         name: room, methods: ["create"],
         member: { name: member, methods: ["publish", "subscribe", "updateMetadata"] },
@@ -43,6 +44,8 @@ export function issueToken(role, nowSec = Math.floor(Date.now() / 1000)) {
   return { token: `${head}.${body}.${sig}`, room, member, expiresAt: payload.exp };
 }
 
+import { SkyWayBridge } from "./bridge.mjs";
+export const bridge = new SkyWayBridge({ issueToken });
 const pages = { "/": "viewer.html", "/viewer": "viewer.html", "/publisher": "publisher.html" };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
@@ -51,10 +54,12 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify(obj));
   };
   if (url.pathname === "/skyway/health")
-    return json(200, { ok: true, configured: !!(APP_ID && SECRET), room: roomName() });
+    return json(200, { ok: true, configured: !!(APP_ID && SECRET),
+      room: bridge.skyway?.roomName || roomName(), bridge: bridge.health() });
   if (url.pathname === "/skyway/token") {
     const role = url.searchParams.get("role") === "publisher" ? "ps5" : "viewer";
-    const t = issueToken(role);
+    const t = issueToken(role, Math.floor(Date.now() / 1000),
+      role === "viewer" ? bridge.skyway?.roomName : null);
     if (!t) return json(503, { ok: false, error: "SKYWAY_APP_ID / SKYWAY_SECRET_KEY not set" });
     return json(200, { ok: true, ...t });
   }
@@ -68,6 +73,7 @@ const server = http.createServer((req, res) => {
   }
   json(404, { ok: false });
 });
+bridge.attach(server);
 if (import.meta.url === `file://${process.argv[1]}`)
-  server.listen(PORT, "0.0.0.0", () => console.log(`skyway viewer :${PORT} configured=${!!(APP_ID && SECRET)} room=${roomName()}`));
+  server.listen(PORT, "0.0.0.0", () => console.log(`skyway viewer+bridge :${PORT} configured=${!!(APP_ID && SECRET)} room=${roomName()}`));
 export { server };

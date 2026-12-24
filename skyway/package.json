@@ -1,1 +1,17 @@
-{"name":"orbit-skyway-viewer","private":true,"type":"module","engines":{"node":">=20"},"scripts":{"start":"node server.mjs","test":"node test.mjs"}}
+{
+  "name": "orbit-skyway-viewer",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test.mjs && node test_bridge.mjs"
+  },
+  "dependencies": {
+    "@skyway-sdk/room": "^2.5.2",
+    "opusscript": "^0.1.1",
+    "werift": "^0.29.4"
+  }
+}

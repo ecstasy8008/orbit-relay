@@ -1,0 +1,386 @@
+// PS5 SkyWay publisher bridge (2026-12-25)
+// PS5 sender (WS, H.264 Annex B AU + IMA-ADPCM audio records, same wire
+// protocol as alt_relay/relay.mjs) -> SkyWay SFU (WebRTC) publisher.
+// Viewer input arrives on SkyWay DataStream and is forwarded to the sender
+// as {"events":[...]} text frames, identical to the WS relay.
+//
+// Stack: werift polyfill + official @skyway-sdk/room in Node (unofficial,
+// per werift author's SkyWay Advent Calendar 2026 article). H.264 is
+// packetized passthrough (no transcode); audio ADPCM -> PCM -> Opus.
+//
+// Auth: sender ingest requires X-Agent-Token (env RELAY_AGENT_TOKEN or the
+// pinned SHA-256 of the existing sender token, same as orbit-relay repo).
+import crypto from "node:crypto";
+import { createRequire } from "node:module";
+
+const TOKEN_SHA256 =
+  "56c07e61688c1a2dca7fcd57cc5601d09859f5f563f235485adf6c58a176f7b6";
+export function tokenOk(v) {
+  if (!v) return false;
+  if (process.env.RELAY_AGENT_TOKEN) return v === process.env.RELAY_AGENT_TOKEN;
+  return crypto.createHash("sha256").update(v).digest("hex") === TOKEN_SHA256;
+}
+
+// ---- IMA-ADPCM stereo block decode (twin of sender_core.c) ----
+// Block: [predL s16le][idxL u8][0][predR s16le][idxR u8][0] + 960B nibbles
+// (high=L, low=R), 960 frames = 20ms @48kHz.
+const STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3326,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+export function decodeAdpcmBlock(block) {
+  if (block.length < 8 + 960) return null;
+  const pred = [block.readInt16LE(0), block.readInt16LE(4)];
+  const index = [block[2], block[6]];
+  if (index[0] > 88 || index[1] > 88) return null;
+  const pcm = Buffer.alloc(960 * 4);
+  for (let i = 0; i < 960; i++) {
+    const byte = block[8 + i];
+    for (let ch = 0; ch < 2; ch++) {
+      const nib = ch === 0 ? byte >> 4 : byte & 15;
+      const step = STEP[index[ch]];
+      let diff = step >> 3;
+      if (nib & 4) diff += step;
+      if (nib & 2) diff += step >> 1;
+      if (nib & 1) diff += step >> 2;
+      pred[ch] += nib & 8 ? -diff : diff;
+      pred[ch] = Math.max(-32768, Math.min(32767, pred[ch]));
+      index[ch] = Math.max(0, Math.min(88, index[ch] + IDX[nib]));
+      pcm.writeInt16LE(pred[ch], (i * 2 + ch) * 2);
+    }
+  }
+  return pcm;
+}
+
+// ---- minimal RFC6455 server (same as alt_relay) ----
+function wsAccept(req, socket) {
+  const key = req.headers["sec-websocket-key"];
+  if (!key) { socket.destroy(); return null; }
+  const accept = crypto.createHash("sha1")
+    .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+    `Connection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.setNoDelay(true);
+  const conn = { socket, buf: Buffer.alloc(0), frag: [], fragOp: 0,
+                 alive: true, onmessage: null, onclose: null };
+  socket.on("data", (d) => {
+    conn.buf = conn.buf.length ? Buffer.concat([conn.buf, d]) : d;
+    for (;;) {
+      const f = parseFrame(conn);
+      if (!f) break;
+      if (f.op === 8) { try { socket.end(); } catch {} cleanup(); return; }
+      if (f.op === 9) { sendFrame(conn, 10, f.payload); continue; }
+      if (f.op === 10) continue;
+      if (f.op === 0) conn.frag.push(f.payload);
+      else { conn.frag = [f.payload]; conn.fragOp = f.op; }
+      if (f.fin) {
+        const msg = Buffer.concat(conn.frag); conn.frag = [];
+        if (conn.onmessage) conn.onmessage(conn.fragOp, msg);
+      }
+    }
+  });
+  const cleanup = () => {
+    if (!conn.alive) return; conn.alive = false;
+    if (conn.onclose) conn.onclose();
+  };
+  socket.on("close", cleanup); socket.on("error", cleanup);
+  return conn;
+}
+function parseFrame(conn) {
+  const b = conn.buf;
+  if (b.length < 2) return null;
+  const fin = (b[0] & 0x80) !== 0, op = b[0] & 0x0f;
+  const masked = (b[1] & 0x80) !== 0;
+  let len = b[1] & 0x7f, off = 2;
+  if (len === 126) { if (b.length < off + 2) return null;
+    len = b.readUInt16BE(off); off += 2; }
+  else if (len === 127) { if (b.length < off + 8) return null;
+    len = Number(b.readBigUInt64BE(off)); off += 8; }
+  if (len > 8 * 1024 * 1024) { conn.socket.destroy(); return null; }
+  let mask = null;
+  if (masked) { if (b.length < off + 4) return null;
+    mask = b.subarray(off, off + 4); off += 4; }
+  if (b.length < off + len) return null;
+  let payload = Buffer.from(b.subarray(off, off + len));
+  if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+  conn.buf = b.subarray(off + len);
+  return { fin, op, payload };
+}
+function sendFrame(conn, op, payload) {
+  if (!conn.alive) return false;
+  const len = payload.length;
+  let head;
+  if (len < 126) { head = Buffer.from([0x80 | op, len]); }
+  else if (len < 65536) { head = Buffer.alloc(4);
+    head[0] = 0x80 | op; head[1] = 126; head.writeUInt16BE(len, 2); }
+  else { head = Buffer.alloc(10); head[0] = 0x80 | op; head[1] = 127;
+    head.writeBigUInt64BE(BigInt(len), 2); }
+  try { conn.socket.write(Buffer.concat([head, payload])); return true; }
+  catch { return false; }
+}
+
+export class SkyWayBridge {
+  constructor({ issueToken, log = console.log }) {
+    this.issueToken = issueToken;
+    this.log = log;
+    this.sender = null;
+    this.senderLastAt = 0;
+    this.stats = { videoAu: 0, videoDropped: 0, audioBlocks: 0,
+      rtpPackets: 0, inputEvents: 0, keyframeRequests: 0, pli: 0 };
+    this.owner = null;
+    this.ownerLastAt = 0;
+    this.lastKfReqAt = 0;
+    this.awaitingKeyframe = true;
+    this.spsPps = null; // Annex B SPS+PPS cache
+    this.skyway = null; // {context, room, me, videoTrack, audioTrack, data}
+    this.joining = null;
+    this.packetizer = null;
+    this.opus = null;
+    this.audioTs = 0;
+    this.audioSeq = 0;
+    this.videoTsBase = null;
+  }
+
+  health() {
+    return {
+      sender_connected: !!this.sender,
+      sender_state: this.sender && Date.now() - this.senderLastAt < 2500
+        ? "live" : "idle",
+      skyway_joined: !!this.skyway,
+      input_owner: this.owner,
+      ...this.stats,
+    };
+  }
+
+  deliver(events) {
+    if (!events.length || !this.sender) return;
+    for (const e of events)
+      if (e.received_ts === undefined) e.received_ts = Date.now();
+    sendFrame(this.sender, 1, Buffer.from(JSON.stringify({ events })));
+  }
+  setOwner(next) {
+    if (this.owner === next) { this.ownerLastAt = Date.now(); return; }
+    this.owner = next; this.ownerLastAt = Date.now();
+    this.deliver([{ type: "neutral" }, { type: "owner", owner: next }]);
+  }
+  requestKeyframe(force = false) {
+    const now = Date.now();
+    if (!force && now - this.lastKfReqAt < 300) return;
+    this.lastKfReqAt = now;
+    this.stats.keyframeRequests++;
+    this.deliver([{ type: "request_keyframe" }]);
+  }
+
+  attach(httpServer) {
+    httpServer.on("upgrade", (req, socket) => {
+      const url = new URL(req.url, "http://x");
+      if (url.pathname !== "/relay/ingest/ws") return; // not ours
+      if (!tokenOk(req.headers["x-agent-token"])) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n"); return socket.destroy();
+      }
+      const conn = wsAccept(req, socket); if (!conn) return;
+      if (this.sender && this.sender !== conn) this.sender.socket.destroy();
+      this.sender = conn;
+      this.senderLastAt = Date.now();
+      this.awaitingKeyframe = true;
+      this.videoTsBase = null;
+      this.log("[bridge] PS5 sender connected");
+      this.deliver([{ type: "owner", owner: this.owner }]);
+      this.ensureSkyWay().catch((e) =>
+        this.log("[bridge] SkyWay join failed: " + e.message));
+      this.requestKeyframe(true);
+      conn.onmessage = (op, msg) => { if (op === 2) this.onRecord(msg); };
+      conn.onclose = () => {
+        if (this.sender === conn) {
+          this.sender = null;
+          this.log("[bridge] PS5 sender disconnected");
+        }
+      };
+    });
+    // owner idle release -> physical controller priority (same as WS relay)
+    setInterval(() => {
+      if (this.owner && Date.now() - this.ownerLastAt > 3000)
+        this.setOwner(null);
+    }, 500).unref();
+  }
+
+  async ensureSkyWay() {
+    if (this.skyway) return this.skyway;
+    if (this.joining) return this.joining;
+    this.joining = (async () => {
+      const t = this.issueToken("ps5");
+      if (!t) throw new Error("SkyWay not configured");
+      // Polyfill must be installed before SkyWay SDK module loads.
+      const { installPolyfill } = await import("werift/polyfill");
+      const { useOPUS, useH264, MediaStreamTrack, H264Packetizer,
+        RtpPacket, RtpHeader, PictureLossIndication, FullIntraRequest } =
+        await import("werift");
+      try {
+        installPolyfill({
+          mediaRegister: [],
+          peerConnectionConfig: {
+            codecs: {
+              audio: [useOPUS({ parameters: "minptime=10;useinbandfec=1;stereo=1" })],
+              video: [useH264()],
+            },
+          },
+        });
+      } catch (e) { /* already installed on rejoin */ }
+      this._werift = { MediaStreamTrack, H264Packetizer, RtpPacket, RtpHeader };
+      const { SkyWayContext, SkyWayRoom, SkyWayStreamFactory,
+        LocalVideoStream, LocalAudioStream } =
+        await import("@skyway-sdk/room");
+      const context = await SkyWayContext.Create(t.token,
+        { log: { level: "disable" } });
+      const room = await SkyWayRoom.FindOrCreate(context,
+        { type: "sfu", name: t.room });
+      const me = await room.join({ name: t.member,
+        preventAutoLeaveOnBeforeUnload: true });
+      const videoTrack = new MediaStreamTrack({ kind: "video" });
+      const audioTrack = new MediaStreamTrack({ kind: "audio" });
+      videoTrack.onReceiveRtcp.subscribe((pkt) => {
+        if (pkt instanceof PictureLossIndication ||
+            pkt instanceof FullIntraRequest ||
+            pkt?.constructor?.name === "PictureLossIndication" ||
+            pkt?.constructor?.name === "FullIntraRequest") {
+          this.stats.pli++;
+          this.awaitingKeyframe = true;
+          this.requestKeyframe();
+        }
+      });
+      await me.publish(new LocalVideoStream(videoTrack), {
+        codecCapabilities: [{ mimeType: "video/h264" }],
+        encodings: [{ maxBitrate: 15_000_000, maxFramerate: 60 }],
+        metadata: JSON.stringify({ type: "ps5", source: "orbit-bridge" }),
+      });
+      await me.publish(new LocalAudioStream(audioTrack), {
+        codecCapabilities: [{ mimeType: "audio/opus" }],
+      });
+      const data = await SkyWayStreamFactory.createDataStream(
+        { ordered: false, maxRetransmits: 0 });
+      await me.publish(data);
+      const subscribeData = async (pub) => {
+        if (pub.publisher.id === me.id || pub.contentType !== "data") return;
+        const { stream } = await me.subscribe(pub.id);
+        stream.onData.add((d) => this.onViewerData(d));
+        this.requestKeyframe(true);
+      };
+      for (const pub of room.publications)
+        subscribeData(pub).catch((e) => this.log("[bridge] sub " + e.message));
+      room.onStreamPublished.add((e) =>
+        subscribeData(e.publication).catch((err) =>
+          this.log("[bridge] sub " + err.message)));
+      room.onStreamUnpublished.add(() => {
+        // viewer left: neutralize so no ghost input remains
+        this.deliver([{ type: "neutral" }]);
+      });
+      this.packetizer = new H264Packetizer(
+        { maxPayloadSize: 1200, payloadType: 96, ssrc: 0x50533556 });
+      const require = createRequire(import.meta.url);
+      const OpusScript = require("opusscript");
+      this.opus = new OpusScript(48000, 2, OpusScript.Application.AUDIO);
+      try { this.opus.setBitrate(128000); } catch {}
+      this.skyway = { context, room, me, videoTrack, audioTrack, data,
+        roomName: t.room };
+      this.log(`[bridge] SkyWay joined room=${t.room} member=${t.member}`);
+      this.requestKeyframe(true);
+      return this.skyway;
+    })();
+    try { return await this.joining; }
+    finally { this.joining = null; }
+  }
+
+  onViewerData(d) {
+    let ev;
+    try { ev = JSON.parse(typeof d === "string" ? d : d.toString()); }
+    catch { return; }
+    const events = Array.isArray(ev?.events) ? ev.events : [ev];
+    for (const e of events) {
+      if (!e || typeof e !== "object") continue;
+      if (e.type === "heartbeat") continue;
+      if (e.type === "request_keyframe") { this.requestKeyframe(); continue; }
+      if (this.owner !== "browser") this.setOwner("browser");
+      else this.ownerLastAt = Date.now();
+      this.stats.inputEvents++;
+      this.deliver([e]);
+    }
+  }
+
+  onRecord(buf) {
+    this.senderLastAt = Date.now();
+    if (buf.length < 18) return;
+    const type = buf[4], flags = buf[5];
+    const tsUs = Number(buf.readBigUInt64BE(10));
+    const payload = buf.subarray(18);
+    if (type === 1) this.onVideo(payload, (flags & 1) !== 0, tsUs);
+    else if (type === 2) this.onAudio(payload);
+  }
+
+  onVideo(au, keyframe, tsUs) {
+    this.stats.videoAu++;
+    // Cache SPS/PPS (NAL 7/8) for IDR completion.
+    const nals = splitAnnexB(au);
+    const sps = nals.filter((n) => (n[0] & 31) === 7);
+    const pps = nals.filter((n) => (n[0] & 31) === 8);
+    if (sps.length && pps.length)
+      this.spsPps = Buffer.concat([...sps, ...pps].map(
+        (n) => Buffer.concat([Buffer.from([0, 0, 0, 1]), n])));
+    if (!this.skyway || !this.packetizer) {
+      if (!this.joining) this.ensureSkyWay().catch(() => {});
+      this.stats.videoDropped++;
+      return;
+    }
+    if (this.awaitingKeyframe && !keyframe) {
+      this.stats.videoDropped++;
+      return;
+    }
+    let data = au;
+    if (keyframe && this.spsPps && !(sps.length && pps.length))
+      data = Buffer.concat([this.spsPps, au]);
+    if (keyframe) this.awaitingKeyframe = false;
+    // RTP timestamp 90kHz from sender ts (us); fall back to arrival clock.
+    let ts;
+    if (tsUs > 0) {
+      if (this.videoTsBase === null) this.videoTsBase = tsUs;
+      ts = Math.floor((tsUs - this.videoTsBase) * 0.09) >>> 0;
+    } else ts = Math.floor(Date.now() * 90) >>> 0;
+    let packets;
+    try { packets = this.packetizer.packetize(data, ts, { isKeyframe: keyframe }); }
+    catch (e) { this.stats.videoDropped++; return; }
+    for (const p of packets) {
+      this.skyway.videoTrack.writeRtp(p);
+      this.stats.rtpPackets++;
+    }
+  }
+
+  onAudio(block) {
+    this.stats.audioBlocks++;
+    if (!this.skyway || !this.opus) return;
+    const pcm = decodeAdpcmBlock(block);
+    if (!pcm) return;
+    let opus;
+    try { opus = this.opus.encode(pcm, 960); } catch { return; }
+    const { RtpPacket, RtpHeader } = this._werift;
+    const header = new RtpHeader({
+      version: 2, padding: false, extension: false, marker: false,
+      payloadType: 111, sequenceNumber: this.audioSeq++ & 0xffff,
+      timestamp: this.audioTs >>> 0, ssrc: 0x50533541,
+    });
+    this.audioTs = (this.audioTs + 960) >>> 0;
+    this.skyway.audioTrack.writeRtp(new RtpPacket(header, Buffer.from(opus)));
+  }
+}
+
+export function splitAnnexB(buf) {
+  const nals = [];
+  let start = -1;
+  for (let i = 0; i + 3 < buf.length; i++) {
+    if (buf[i] === 0 && buf[i + 1] === 0 &&
+        (buf[i + 2] === 1 || (buf[i + 2] === 0 && buf[i + 3] === 1))) {
+      const scLen = buf[i + 2] === 1 ? 3 : 4;
+      if (start >= 0 && i > start) nals.push(buf.subarray(start, i));
+      start = i + scLen;
+      i += scLen - 1;
+    }
+  }
+  if (start >= 0 && start < buf.length) nals.push(buf.subarray(start));
+  return nals.filter((n) => n.length > 0);
+}

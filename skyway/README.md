@@ -26,12 +26,22 @@ PS5ブラウザリレー viewer。シンガポールRender中継を国内SFUへ�
 4. `https://<service>/skyway/health` で `configured:true` を確認
 5. PCで `/publisher` → テスト映像配信、スマホで `/` を開き映像・入力・遅延を確認
 
-## 未完（正直な範囲）
-- **PS5側publisherは未実装。** 現行senderはWebSocketでH.264 Annex B+ADPCMを送る方式で
-  SkyWay (WebRTC ICE/DTLS/SRTP+独自シグナリング) へ直接繋がらない。
-  次段は (a) Nodeブリッジ: sender WS受信→werift+SkyWay JS SDKでpublish
-  （werift polyfillでJS SDKがNode動作する報告あり、H.264パススルー可否要検証）、
-  または (b) PS5 ELF内WebRTC publisher実装。
+## PS5 publisherブリッジ (bridge.mjs, 2026-12-25実装)
+- PS5 senderの接続先をこのサービスへ切り替えるだけでよい:
+  `relay_host=orbit-skyway.onrender.com` (port 443, ws, 同じagent token)。
+  ingestは既存と同一 `/relay/ingest/ws` + X-Agent-Token (SHA-256照合)。
+- 映像: H.264 Annex B AUをwerift H264PacketizerでRTP化しパススルーpublish
+  (再エンコードなし)。SPS/PPSキャッシュでIDR補完、PLI/FIR受信で
+  senderへrequest_keyframe、keyframe待ち中は非keyframe破棄。
+- 音声: IMA-ADPCM 20msブロック→PCM→Opus 128kbps (opusscript) publish。
+- 入力: viewer DataStream {events:[...]} をsenderへ転送。owner=物理優先、
+  ブラウザ初回入力でclaim、3秒idleで解放、viewer離脱でneutral。
+- viewerのroomはブリッジ参加中roomに追従 (日付跨ぎ対策)。
+- **注意**: ブリッジ設置場所がRender Singaporeのため、PS5→Singapore ingest
+  の往復は残る (映像はSingapore→SkyWay SFU国内→viewer)。国内ブリッジ
+  ホストまたはPS5 ELF内publisherが本命の次段。SFUのジッタ/ペーシングで
+  紙芝居化が改善するかは実機未検証。
+- Render Build Commandは `npm ci` 必須 (旧 `true` では依存が入らない)。
 - 実機遅延・国内着地・H.264プロファイル適合は未検証。まずpublisher.htmlで実測する。
 - SFU通信量は入出力合計。720p/15Mbps視聴1人で約13.5GB/h → Free 500GBで月約37時間。
 

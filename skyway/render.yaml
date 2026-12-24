@@ -3,7 +3,7 @@ services:
     name: orbit-skyway
     runtime: node
     plan: free
-    buildCommand: "true"
+    buildCommand: npm ci
     startCommand: node server.mjs
     healthCheckPath: /skyway/health
     envVars:
