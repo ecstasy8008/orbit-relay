@@ -85,7 +85,7 @@ height:calc(48*var(--dp));padding:calc(8*var(--dp));z-index:25}
 <div id="status">接続中…</div>
 <div id="rotate-hint">端末を横向きにしてください</div>
 <button id="btn-fullscreen" aria-label="fullscreen landscape">⛶ 全画面・横画面</button>
-<button id="btn-mute" aria-label="audio mute toggle">音声 ON</button>
+<button id="btn-mute" aria-label="audio start mute toggle">音声を開始</button>
 <div class="stickzone" id="left-stick" data-stick="left_stick"><div class="stickbase"></div><div class="stickhandle"></div></div>
 <div class="stickzone" id="right-stick" data-stick="right_stick"><div class="stickbase"></div><div class="stickhandle"></div></div>
 <div class="ctl" id="touchpad" aria-label="touchpad"></div>
@@ -124,7 +124,7 @@ window.RTCPeerConnection=Patched;})();
 <script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/room@2.5.2/dist/skyway_room-2.5.2.js"></script>
 <script>
 let _seq=0,_ws=null;const _session=Math.random().toString(36).slice(2,10);
-function send(ev){ev.seq=++_seq;ev.session=_session;ev.ts=ev.ts||Date.now();
+function send(ev){if(window.__orbitDead)return;ev.seq=++_seq;ev.session=_session;ev.ts=ev.ts||Date.now();
 const body=JSON.stringify(ev);
 if(_ws&&_ws.readyState===1){try{_ws.send(body);return;}catch(_){}}
 fetch("/relay/input",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -136,7 +136,7 @@ function resetAllInput(){for(const f of _resets)try{f();}catch(_){}
 setInterval(()=>{/* heartbeat only over a live WS: fetch-fallback
      heartbeats would keep a dead session "alive" and spam POSTs */
   if(document.visibilityState==="visible"&&_ws&&_ws.readyState===1)
-    send({type:"heartbeat",vseq:window.__vseq||0});},50);
+    send({type:"heartbeat",vseq:window.__vseq||0});},250);
 window.addEventListener("blur",resetAllInput);
 window.addEventListener("pagehide",resetAllInput);
 document.addEventListener("visibilitychange",()=>{
@@ -270,12 +270,21 @@ function audioBufferMs(){
 function startAudio(){
   const v=document.getElementById("screen-h264"),a=document.getElementById("remote-audio");
   if(v)v.play().catch(()=>{});
-  if(a){a.muted=audioMuted;a.play().catch(()=>{});}
-  audioStarted=true;audioState=audioMuted?"ミュート":"再生中";
+  if(a){a.volume=1;a.muted=audioMuted;
+    const pr=a.play();
+    if(pr)pr.then(()=>{audioStarted=true;
+      audioState=audioMuted?"ミュート":"再生中";
+      const b=document.getElementById("btn-mute");
+      if(b&&!audioMuted)b.textContent="音声 ON";
+    }).catch(()=>{audioStarted=false;audioState="音声ブロック中";
+      const b=document.getElementById("btn-mute");
+      if(b)b.textContent="音声を開始";});
+  }
 }
 /* click (not pointerdown): keyboard-operable, no double-toggle */
 document.getElementById("btn-mute").addEventListener("click",e=>{
   e.stopPropagation();
+  if(!audioStarted){audioMuted=false;startAudio();return;}
   audioMuted=!audioMuted;
   e.currentTarget.textContent=audioMuted?"音声 OFF":"音声 ON";
   e.currentTarget.setAttribute("aria-pressed",audioMuted?"true":"false");
@@ -461,8 +470,9 @@ for(const el of document.querySelectorAll("[data-stick]")){
     active=e.pointerId;try{el.setPointerCapture(e.pointerId);}catch(_){}
     const r=el.getBoundingClientRect();cx=e.clientX-r.left;cy=e.clientY-r.top;
     place();move(e);});
-  el.addEventListener("pointermove",e=>{if(active===e.pointerId)move(e);});
-  el.addEventListener("pointerrawupdate",e=>{if(active===e.pointerId)move(e);});
+  let rawSeen=false;
+  el.addEventListener("pointermove",e=>{if(!rawSeen&&active===e.pointerId)move(e);});
+  el.addEventListener("pointerrawupdate",e=>{rawSeen=true;if(active===e.pointerId)move(e);});
   const end=e=>{if(active!==e.pointerId)return;active=null;
     base.style.display=handle.style.display="none";emit(0,0,true);};
   el.addEventListener("pointerup",end);
@@ -507,6 +517,28 @@ document.addEventListener("contextmenu",e=>e.preventDefault());
    subscribed video -> black screen. Now: subscribe first, publish nothing,
    input goes over a plain WS to the bridge server. */
 const statusEl=document.getElementById("status");
+/* Single-tab guard (2026-12-25): health showed viewers=3 -- every extra
+   tab subscribes another 15Mbps video + audio copy and floods input,
+   which is direct congestion latency + audio starvation on the phone.
+   Newest tab wins; older tabs leave SkyWay, close input, and stop. */
+const _tabId=Math.random().toString(36).slice(2);
+try{localStorage.setItem("orbit-viewer-owner",
+  JSON.stringify({id:_tabId,ts:Date.now()}));}catch(_){}
+setInterval(()=>{try{
+  const o=JSON.parse(localStorage.getItem("orbit-viewer-owner")||"null");
+  if(!window.__orbitDead&&o&&o.id===_tabId){
+    o.ts=Date.now();localStorage.setItem("orbit-viewer-owner",JSON.stringify(o));
+  }else if(!window.__orbitDead&&o&&o.id!==_tabId&&Date.now()-o.ts<5000){
+    window.__orbitDead=true;
+    skyState="別タブで開いています — このタブは停止中（再読込で切替）";setStatus();
+    try{_ws&&_ws.close();}catch(_){}
+    try{window.__skyMe&&window.__skyMe.leave();}catch(_){}
+    try{window.__skyCtx&&window.__skyCtx.dispose();}catch(_){}
+    const v=document.getElementById("screen-h264"),
+          a=document.getElementById("remote-audio");
+    if(v){v.pause();v.srcObject=null;}
+    if(a){a.pause();a.srcObject=null;}
+  }}catch(_){}},1000);
 const videoEl=document.getElementById("screen-h264");
 const audioEl=document.getElementById("remote-audio");
 let skyState="接続中…",framesSeen=0,inputRtt=null;
@@ -528,7 +560,7 @@ function connectInput(){
   ws.onopen=()=>{const ping=()=>{if(ws.readyState===1)
       ws.send(JSON.stringify({type:"ping",ts:Date.now()}));};
     ping();const iv=setInterval(()=>{if(ws.readyState!==1){clearInterval(iv);return;}ping();},1000);};
-  ws.onclose=()=>{if(_ws===ws)_ws=null;setTimeout(connectInput,1000);};
+  ws.onclose=()=>{if(_ws===ws)_ws=null;if(!window.__orbitDead)setTimeout(connectInput,1000);};
   ws.onerror=()=>{try{ws.close();}catch(_){}};
 }
 connectInput();
@@ -556,6 +588,8 @@ setInterval(()=>{const g=navigator.getGamepads&&navigator.getGamepads()[0];if(!g
       const context=await SkyWayContext.Create(t.token);
       const room=await SkyWayRoom.FindOrCreate(context,{type:"sfu",name:t.room});
       const me=await room.join({name:t.member});
+      window.__skyMe=me;window.__skyCtx=context;
+      if(window.__orbitDead){try{await me.leave();}catch(_){}return;}
       skyState=`SkyWay接続 ${t.room} — PS5映像待ち`;setStatus();
       const subscribed=new Set();
       const subscribe=async pub=>{
@@ -569,7 +603,10 @@ setInterval(()=>{const g=navigator.getGamepads&&navigator.getGamepads()[0];if(!g
             skyState="映像受信中";setStatus();
             send({type:"request_keyframe"});
           }else if(pub.contentType==="audio"){
-            stream.attach(audioEl);audioEl.play().catch(()=>{});
+            stream.attach(audioEl);audioEl.volume=1;audioEl.muted=audioMuted;
+            if(audioStarted)audioEl.play().catch(()=>{});
+            else{const b=document.getElementById("btn-mute");
+              if(b)b.textContent="音声を開始";}
           }
         }catch(e){subscribed.delete(pub.id);console.warn("subscribe",e);}
       };

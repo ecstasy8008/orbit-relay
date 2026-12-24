@@ -125,7 +125,8 @@ export class SkyWayBridge {
     this.senderLastAt = 0;
     this.stats = { videoAu: 0, videoDropped: 0, audioBlocks: 0,
       rtpPackets: 0, inputEvents: 0, keyframeRequests: 0, pli: 0,
-      staleDropped: 0, batchRecords: 0, batchSpanMs: 0, pacerDropped: 0 };
+      staleDropped: 0, batchRecords: 0, batchSpanMs: 0, pacerDropped: 0,
+      audioPeak: 0, audioSilentBlocks: 0, inputLegMs: null, inputLegMaxMs: 0 };
     this.paceQueue = []; // {packet, due} RTP pacer (burst smoothing)
     this.paceNextDue = 0;
     this.paceTimer = null;
@@ -487,6 +488,14 @@ export class SkyWayBridge {
       if (e.type === "request_keyframe") { this.requestKeyframe(); continue; }
       if (this.owner !== "browser") this.setOwner("browser");
       else this.ownerLastAt = Date.now();
+      // viewer->bridge leg from viewer ts (phone/server clocks are both
+      // NTP-synced; treat as estimate). Bridge->PS5 is the same hop back.
+      if (e.ts) { const leg = Date.now() - e.ts;
+        if (leg >= 0 && leg < 5000) {
+          this.stats.inputLegMs = this.stats.inputLegMs === null ? leg
+            : Math.round(this.stats.inputLegMs * 0.8 + leg * 0.2);
+          if (leg > this.stats.inputLegMaxMs) this.stats.inputLegMaxMs = leg;
+        } }
       this.stats.inputEvents++;
       this.deliver([e]);
     }
@@ -594,6 +603,16 @@ export class SkyWayBridge {
     if (!this.skyway || !this.opus) return;
     const pcm = decodeAdpcmBlock(block);
     if (!pcm) return;
+    // Level log: distinguishes silent capture (PS5 audio routed to the
+    // Bluetooth speaker / muted) from viewer-side playback failure.
+    let peak = 0;
+    for (let i = 0; i < pcm.length; i += 2) {
+      const v = Math.abs(pcm.readInt16LE(i));
+      if (v > peak) peak = v;
+    }
+    this.stats.audioPeak = Math.max(peak,
+      Math.round((this.stats.audioPeak || 0) * 0.95));
+    if (peak < 32) this.stats.audioSilentBlocks++;
     let opus;
     try { opus = this.opus.encode(pcm, 960); } catch { return; }
     const { RtpPacket, RtpHeader } = this._werift;
