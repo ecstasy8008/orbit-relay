@@ -134,10 +134,10 @@ function onSenderRecord(buf) {
     const buffered = v.socket.writableLength;
     if (type === 1) {
       if (v.awaitingKeyframe && !keyframe) continue;
-      if (!keyframe && buffered > 512 * 1024) {
+      if (!keyframe && buffered > 256 * 1024) {
         v.awaitingKeyframe = true; requestKeyframe(); continue;
       }
-      if (!keyframe && v.ackVseq !== null && seq - v.ackVseq > 90) {
+      if (!keyframe && v.ackVseq !== null && seq - v.ackVseq > 30) {
         v.awaitingKeyframe = true; requestKeyframe(); continue;
       }
       if (buffered > 2 * 1024 * 1024) { v.socket.destroy(); continue; }
@@ -151,6 +151,9 @@ function onViewerText(v, text) {
   if (!ev || typeof ev !== "object") return;
   if (ev.type === "heartbeat") {
     if (typeof ev.vseq === "number" && ev.vseq > 0) v.ackVseq = ev.vseq;
+    // keep an already-claimed browser session alive while its page
+    // is open; heartbeat alone never steals from physical/chiaki
+    if (owner === "browser") ownerLastAt = Date.now();
     return;
   }
   if (ev.type === "request_keyframe") { requestKeyframe(); return; }
@@ -163,7 +166,7 @@ function onViewerText(v, text) {
 }
 // owner idle release -> physical controller priority
 setInterval(() => {
-  if (owner && Date.now() - ownerLastAt > 3000) setOwner(null);
+  if (owner && Date.now() - ownerLastAt > 10000) setOwner(null);
 }, 500).unref();
 
 const server = http.createServer((req, res) => {
