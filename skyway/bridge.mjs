@@ -266,7 +266,7 @@ export class SkyWayBridge {
         this.viewers = (this.viewers || 0) + 1;
         this.requestKeyframe(true);
         conn.onmessage = (op, msg) => {
-          if (op === 1) this.onViewerData(msg.toString());
+          if (op === 1) this.onViewerData(msg.toString(), conn);
         };
         conn.onclose = () => {
           this.viewers = Math.max(0, (this.viewers || 1) - 1);
@@ -465,13 +465,21 @@ export class SkyWayBridge {
     } finally { this.joining = null; }
   }
 
-  onViewerData(d) {
+  onViewerData(d, conn = null) {
     let ev;
     try { ev = JSON.parse(typeof d === "string" ? d : d.toString()); }
     catch { return; }
     const events = Array.isArray(ev?.events) ? ev.events : [ev];
     for (const e of events) {
       if (!e || typeof e !== "object") continue;
+      if (e.type === "ping") {
+        // Input-path RTT probe: viewer stamps ts, we echo instantly.
+        // This leg (viewer<->bridge) is half the input path; the
+        // bridge<->PS5 leg is the same Singapore hop in reverse.
+        if (conn) sendFrame(conn, 1, Buffer.from(JSON.stringify(
+          { type: "pong", ts: e.ts, bridge_ts: Date.now() })));
+        continue;
+      }
       if (e.type === "heartbeat") {
         if (this.owner === "browser") this.ownerLastAt = Date.now();
         continue;

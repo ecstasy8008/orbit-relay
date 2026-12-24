@@ -509,9 +509,10 @@ document.addEventListener("contextmenu",e=>e.preventDefault());
 const statusEl=document.getElementById("status");
 const videoEl=document.getElementById("screen-h264");
 const audioEl=document.getElementById("remote-audio");
-let skyState="接続中…",framesSeen=0;
+let skyState="接続中…",framesSeen=0,inputRtt=null;
 function setStatus(){statusEl.textContent=skyState+
-  (videoEl.videoWidth?` ${videoEl.videoWidth}x${videoEl.videoHeight}`:"");}
+  (videoEl.videoWidth?` ${videoEl.videoWidth}x${videoEl.videoHeight}`:"")+
+  (inputRtt!==null?` 入力RTT${inputRtt}ms`:"");}
 setInterval(()=>{ /* fps from playback quality; stall detector */
   const q=videoEl.getVideoPlaybackQuality&&videoEl.getVideoPlaybackQuality();
   if(q){const f=q.totalVideoFrames-framesSeen;framesSeen=q.totalVideoFrames;
@@ -521,6 +522,12 @@ function connectInput(){
   const proto=location.protocol==="https:"?"wss:":"ws:";
   const ws=new WebSocket(`${proto}//${location.host}/relay/input/ws`);
   _ws=ws;
+  ws.onmessage=ev=>{try{const m=JSON.parse(ev.data);
+    if(m.type==="pong"&&m.ts){const r=Date.now()-m.ts;
+      inputRtt=inputRtt===null?r:Math.round(inputRtt*0.7+r*0.3);}}catch(_){}};
+  ws.onopen=()=>{const ping=()=>{if(ws.readyState===1)
+      ws.send(JSON.stringify({type:"ping",ts:Date.now()}));};
+    ping();const iv=setInterval(()=>{if(ws.readyState!==1){clearInterval(iv);return;}ping();},1000);};
   ws.onclose=()=>{if(_ws===ws)_ws=null;setTimeout(connectInput,1000);};
   ws.onerror=()=>{try{ws.close();}catch(_){}};
 }
