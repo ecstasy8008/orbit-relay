@@ -124,7 +124,11 @@ export class SkyWayBridge {
     this.sender = null;
     this.senderLastAt = 0;
     this.stats = { videoAu: 0, videoDropped: 0, audioBlocks: 0,
-      rtpPackets: 0, inputEvents: 0, keyframeRequests: 0, pli: 0 };
+      rtpPackets: 0, inputEvents: 0, keyframeRequests: 0, pli: 0,
+      staleDropped: 0, batchRecords: 0, batchSpanMs: 0, pacerDropped: 0 };
+    this.paceQueue = []; // {packet, due} RTP pacer (burst smoothing)
+    this.paceNextDue = 0;
+    this.paceTimer = null;
     this.owner = null;
     this.ownerLastAt = 0;
     this.lastKfReqAt = 0;
@@ -189,12 +193,50 @@ export class SkyWayBridge {
     if (!this.skyway && !this.joining)
       this.ensureSkyWay().catch((e) =>
         this.log("[bridge] SkyWay join failed: " + e.message));
-    let off = 0, n = 0;
+    // Parse the whole batch first. In batch mode the sender's writer
+    // blocks on each POST (Singapore RTT), so AUs queue on the PS5 and
+    // arrive here as a burst spanning hundreds of ms. Forwarding the
+    // whole burst makes the viewer play old frames late (slideshow +
+    // growing latency). Drop records older than the newest video AU
+    // minus 400ms and resync from a fresh IDR instead: latest frame
+    // wins over every frame late.
+    const recs = [];
+    let off = 0, n = 0, maxVideoTs = 0, minVideoTs = Infinity;
     while (off + 18 <= buf.length) {
       const len = buf.readUInt32BE(off);
       if (len > 4_000_000 || off + 18 + len > buf.length) break;
-      this.onRecord(buf.subarray(off, off + 18 + len));
+      const rec = buf.subarray(off, off + 18 + len);
+      recs.push(rec);
+      if (rec[4] === 1) {
+        const ts = Number(rec.readBigUInt64BE(10));
+        if (ts > maxVideoTs) maxVideoTs = ts;
+        if (ts > 0 && ts < minVideoTs) minVideoTs = ts;
+      }
       off += 18 + len; n++;
+    }
+    this.stats.batchRecords = n;
+    this.stats.batchSpanMs = maxVideoTs && minVideoTs !== Infinity
+      ? Math.round((maxVideoTs - minVideoTs) / 1000) : 0;
+    const cutoff = maxVideoTs ? maxVideoTs - 400_000 : 0;
+    const willDropStale = cutoff && recs.some((rec) =>
+      rec[4] === 1 && Number(rec.readBigUInt64BE(10)) > 0 &&
+      Number(rec.readBigUInt64BE(10)) < cutoff &&
+      !(rec[5] & 1));
+    if (willDropStale) {
+      // Mid-GOP cut: kept P-frames would reference dropped frames.
+      // Drop to a fresh IDR (sender honors request_keyframe ~300ms)
+      // instead of forwarding a broken, late GOP.
+      this.awaitingKeyframe = true;
+      this.requestKeyframe();
+    }
+    for (const rec of recs) {
+      const ts = Number(rec.readBigUInt64BE(10));
+      if (cutoff && ts > 0 && ts < cutoff) {
+        this.stats.staleDropped++;
+        if (rec[4] === 1) this.stats.videoDropped++;
+        continue;
+      }
+      this.onRecord(rec);
     }
     const events = this.pendingEvents.splice(0);
     return { ok: true, records: n, events };
@@ -474,18 +516,65 @@ export class SkyWayBridge {
     if (keyframe && this.spsPps && !(sps.length && pps.length))
       data = Buffer.concat([this.spsPps, au]);
     if (keyframe) this.awaitingKeyframe = false;
-    // RTP timestamp 90kHz from sender ts (us); fall back to arrival clock.
-    let ts;
-    if (tsUs > 0) {
-      if (this.videoTsBase === null) this.videoTsBase = tsUs;
-      ts = Math.floor((tsUs - this.videoTsBase) * 0.09) >>> 0;
-    } else ts = Math.floor(Date.now() * 90) >>> 0;
+    // RTP timestamp synthesis (slideshow fix, 2026-12-25): sender ts is
+    // stamped at batch_append, i.e. AFTER the AU queue. In batch mode
+    // the writer blocks on each POST, the queue builds, then ~a dozen
+    // AUs are appended within a few ms -- their sender timestamps are
+    // compressed to near-identical, so the viewer's jitter buffer
+    // drops/plays them as a burst then starves until the next batch:
+    // slideshow. Synthesize a monotonic 60fps RTP clock instead, with
+    // catch-up compression when the virtual clock runs >120ms ahead
+    // of arrival (bounded latency, no GOP break), and rebase after a
+    // >120ms arrival gap so a stall does not add permanent delay.
+    const now = Date.now();
+    if (!this.nextVideoTs || now - (this.lastVideoArrival || 0) > 120)
+      this.nextVideoTs = Math.floor(now * 90);
+    const ts = this.nextVideoTs >>> 0;
+    const aheadMs = this.nextVideoTs / 90 - now;
+    this.nextVideoTs += aheadMs > 200 ? 500 : aheadMs > 120 ? 1000 : 1500;
+    this.lastVideoArrival = now;
     let packets;
     try { packets = this.packetizer.packetize(data, ts, { isKeyframe: keyframe }); }
     catch (e) { this.stats.videoDropped++; return; }
-    for (const p of packets) {
-      this.skyway.videoTrack.writeRtp(p);
-      this.stats.rtpPackets++;
+    this.pacePackets(packets);
+  }
+
+  // RTP pacer: batch bursts must not hit the SFU as one instant
+  // mega-burst (loss -> PLI -> freeze). Spread packets at ~24Mbps
+  // (headroom over the 15Mbps cap); drop a whole AU only if the
+  // queue would delay it >200ms, then resync from an IDR.
+  pacePackets(packets) {
+    const now = Date.now();
+    let bytes = 0;
+    for (const p of packets) bytes += p.payload?.length || 1200;
+    const startDue = Math.max(now, this.paceNextDue || 0);
+    if (startDue - now > 200) {
+      this.stats.pacerDropped++;
+      this.stats.videoDropped++;
+      this.awaitingKeyframe = true;
+      this.requestKeyframe();
+      return;
+    }
+    const spanMs = Math.max(1, bytes * 8 / 24_000);
+    packets.forEach((p, i) => {
+      this.paceQueue.push({ p, due: startDue + spanMs * i / packets.length });
+    });
+    this.paceNextDue = startDue + spanMs;
+    if (!this.paceTimer) {
+      this.paceTimer = setInterval(() => {
+        const t = Date.now();
+        while (this.paceQueue.length && this.paceQueue[0].due <= t) {
+          const { p } = this.paceQueue.shift();
+          if (this.skyway) {
+            this.skyway.videoTrack.writeRtp(p);
+            this.stats.rtpPackets++;
+          }
+        }
+        if (!this.paceQueue.length) {
+          clearInterval(this.paceTimer); this.paceTimer = null;
+        }
+      }, 2);
+      this.paceTimer.unref?.();
     }
   }
 
