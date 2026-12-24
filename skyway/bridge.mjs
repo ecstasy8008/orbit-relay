@@ -527,11 +527,13 @@ export class SkyWayBridge {
     // of arrival (bounded latency, no GOP break), and rebase after a
     // >120ms arrival gap so a stall does not add permanent delay.
     const now = Date.now();
-    if (!this.nextVideoTs || now - (this.lastVideoArrival || 0) > 120)
+    if (!this.nextVideoTs || now - (this.lastVideoArrival || 0) > 80)
       this.nextVideoTs = Math.floor(now * 90);
     const ts = this.nextVideoTs >>> 0;
     const aheadMs = this.nextVideoTs / 90 - now;
-    this.nextVideoTs += aheadMs > 200 ? 500 : aheadMs > 120 ? 1000 : 1500;
+    // Extreme-latency catch-up (2026-12-25): compress harder and
+    // earlier so the virtual clock never sits >~50ms ahead.
+    this.nextVideoTs += aheadMs > 100 ? 250 : aheadMs > 50 ? 750 : 1500;
     this.lastVideoArrival = now;
     let packets;
     try { packets = this.packetizer.packetize(data, ts, { isKeyframe: keyframe }); }
@@ -540,22 +542,23 @@ export class SkyWayBridge {
   }
 
   // RTP pacer: batch bursts must not hit the SFU as one instant
-  // mega-burst (loss -> PLI -> freeze). Spread packets at ~24Mbps
-  // (headroom over the 15Mbps cap); drop a whole AU only if the
-  // queue would delay it >200ms, then resync from an IDR.
+  // mega-burst (loss -> PLI -> freeze). Spread packets at ~48Mbps
+  // (extreme-latency tuning 2026-12-25; was 24Mbps, which added
+  // ~10ms/frame and ~67ms on keyframes); drop a whole AU only if
+  // the queue would delay it >80ms, then resync from an IDR.
   pacePackets(packets) {
     const now = Date.now();
     let bytes = 0;
     for (const p of packets) bytes += p.payload?.length || 1200;
     const startDue = Math.max(now, this.paceNextDue || 0);
-    if (startDue - now > 200) {
+    if (startDue - now > 80) {
       this.stats.pacerDropped++;
       this.stats.videoDropped++;
       this.awaitingKeyframe = true;
       this.requestKeyframe();
       return;
     }
-    const spanMs = Math.max(1, bytes * 8 / 24_000);
+    const spanMs = Math.max(1, bytes * 8 / 48_000);
     packets.forEach((p, i) => {
       this.paceQueue.push({ p, due: startDue + spanMs * i / packets.length });
     });
