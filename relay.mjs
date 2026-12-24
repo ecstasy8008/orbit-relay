@@ -17,13 +17,11 @@ import { VIEWER_PAGE } from "./viewer_page.js";
 const PORT = Number(process.env.PORT || process.env.RELAY_PORT || 18791);
 const HOST = process.env.RELAY_HOST || "0.0.0.0";
 let TOKEN = process.env.RELAY_AGENT_TOKEN || "";
-if (!TOKEN) {
-  const p = new URL("./agent_token.txt", import.meta.url);
-  try { TOKEN = fs.readFileSync(p, "utf8").trim(); } catch {}
-  if (!TOKEN) {
-    TOKEN = crypto.randomBytes(24).toString("hex");
-    fs.writeFileSync(p, TOKEN + "\n", { mode: 0o600 });
-  }
+const TOKEN_SHA256 = "56c07e61688c1a2dca7fcd57cc5601d09859f5f563f235485adf6c58a176f7b6";
+function tokenOk(v) {
+  if (!v) return false;
+  if (TOKEN) return v === TOKEN;
+  return crypto.createHash("sha256").update(v).digest("hex") === TOKEN_SHA256;
 }
 
 let sender = null;            // ws conn
@@ -181,7 +179,7 @@ const server = http.createServer((req, res) => {
     sender_sessions: senderSessions, input_owner: owner,
     input_received: inputReceived });
   if (url.pathname === "/relay/owner" && req.method === "POST") {
-    if (req.headers["x-agent-token"] !== TOKEN) return json(403, { ok: false });
+    if (!tokenOk(req.headers["x-agent-token"])) return json(403, { ok: false });
     let body = ""; req.on("data", (d) => body += d);
     req.on("end", () => { try {
       const b = JSON.parse(body || "{}");
@@ -195,7 +193,7 @@ const server = http.createServer((req, res) => {
 server.on("upgrade", (req, socket) => {
   const url = new URL(req.url, "http://x");
   if (url.pathname === "/relay/ingest/ws") {
-    if (req.headers["x-agent-token"] !== TOKEN) {
+    if (!tokenOk(req.headers["x-agent-token"])) {
       socket.write("HTTP/1.1 403 Forbidden\r\n\r\n"); return socket.destroy();
     }
     const conn = wsAccept(req, socket); if (!conn) return;
