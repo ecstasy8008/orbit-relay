@@ -754,7 +754,7 @@ export class SkyWayBridge {
     let packets;
     try { packets = this.packetizer.packetize(data, ts, { isKeyframe: keyframe }); }
     catch (e) { this.stats.videoDropped++; return; }
-    this.pacePackets(packets);
+    this.pacePackets(packets, keyframe);
   }
 
   // RTP pacer: batch bursts must not hit the SFU as one instant
@@ -763,19 +763,30 @@ export class SkyWayBridge {
   // never queues old frames; 48Mbps still delayed the last packet of
   // a normal frame ~5ms and a keyframe ~33ms). Drop a whole AU only
   // if the queue would delay it >80ms, then resync from an IDR.
-  pacePackets(packets) {
+  pacePackets(packets, keyframe = false) {
     const now = Date.now();
     let bytes = 0;
     for (const p of packets) bytes += p.payload?.length || 1200;
+    // GTA congestion fix (2026-12-25): complex scenes saturate the
+    // 15Mbps capture; bursting at 96Mbps built a network queue
+    // (viewer JB target 173ms, fps 4, freeze 76, ping RTT 866ms).
+    // Pace near the stream rate so the queue lives here, where stale
+    // AUs can be dropped, instead of in the network. Keyframes clear
+    // queued deltas and are never dropped.
+    if (keyframe && this.paceQueue.length) {
+      this.stats.pacerDropped += this.paceQueue.length;
+      this.paceQueue = [];
+      this.paceNextDue = now;
+    }
     const startDue = Math.max(now, this.paceNextDue || 0);
-    if (startDue - now > 80) {
+    if (!keyframe && startDue - now > 50) {
       this.stats.pacerDropped++;
       this.stats.videoDropped++;
       this.awaitingKeyframe = true;
       this.requestKeyframe();
       return;
     }
-    const spanMs = Math.max(1, bytes * 8 / 96_000);
+    const spanMs = Math.max(1, bytes * 8 / 20_000);
     packets.forEach((p, i) => {
       this.stampPlayout(p, "video");
       this.paceQueue.push({ p, due: startDue + spanMs * i / packets.length });
