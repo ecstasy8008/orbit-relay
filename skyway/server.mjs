@@ -11,7 +11,10 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 18792);
 const APP_ID = process.env.SKYWAY_APP_ID || "";
 const SECRET = process.env.SKYWAY_SECRET_KEY || process.env.SKYWAY_SECRET || "";
-const ROOM_PREFIX = process.env.SKYWAY_ROOM_PREFIX || "orbit-ps5";
+// P2P room (2026-12-25): single viewer, so skip the SFU hop entirely
+// (Chiaki is one direct session). New prefix: yesterday's SFU room of
+// the same name cannot be reused as P2P.
+const ROOM_PREFIX = process.env.SKYWAY_ROOM_PREFIX || "orbit-ps5-p2p";
 
 export function roomName(now = new Date()) {
   // Room expires 7 days after creation; date-stamped name avoids stale rooms.

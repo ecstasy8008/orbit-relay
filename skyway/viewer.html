@@ -575,30 +575,51 @@ function connectInput(){
        delay actually applied by the browser, freezes, loss, decoded
        fps. Without this, "one tempo late" cannot be split into
        network vs playout buffering. */
-    let prev=null;
+    let prev=null,prevAt=0;
     const siv=setInterval(async()=>{
       if(ws.readyState!==1||window.__orbitDead){clearInterval(siv);return;}
       try{window.__pinJitter&&window.__pinJitter();
-        let jbDelay=0,jbCount=0,freeze=0,lost=0,decoded=0;
+        let jbDelay=0,jbCount=0,jbTgt=0,jbMin=0,freeze=0,lost=0,
+            decoded=0,decodeTime=0,aJb=0,aJbCount=0,netRtt=null;
         for(const pc of window.__orbitPcs||[]){
           const st=await pc.getStats();
-          st.forEach(r=>{if(r.type==="inbound-rtp"&&
-              (r.kind==="video"||r.mediaType==="video")){
-            jbDelay+=r.jitterBufferDelay||0;
-            jbCount+=r.jitterBufferEmittedCount||0;
-            freeze+=r.freezeCount||0;lost+=r.packetsLost||0;
-            decoded+=r.framesDecoded||0;}});}
-        let jitterMs=null,fps=null;
-        if(prev&&jbCount>prev.jbCount)
-          jitterMs=Math.round((jbDelay-prev.jbDelay)/
-            (jbCount-prev.jbCount)*1000);
-        if(prev&&decoded>=prev.decoded)
-          fps=Math.round((decoded-prev.decoded)/5);
-        prev={jbDelay,jbCount,decoded};
+          st.forEach(r=>{
+            if(r.type==="candidate-pair"&&r.state==="succeeded"&&
+               r.currentRoundTripTime!==undefined)
+              netRtt=Math.round(r.currentRoundTripTime*1000);
+            if(r.type!=="inbound-rtp")return;
+            if(r.kind==="video"||r.mediaType==="video"){
+              jbDelay+=r.jitterBufferDelay||0;
+              jbCount+=r.jitterBufferEmittedCount||0;
+              jbTgt+=r.jitterBufferTargetDelay||0;
+              jbMin+=r.jitterBufferMinimumDelay||0;
+              freeze+=r.freezeCount||0;lost+=r.packetsLost||0;
+              decoded+=r.framesDecoded||0;
+              decodeTime+=r.totalDecodeTime||0;
+            }else if(r.kind==="audio"||r.mediaType==="audio"){
+              aJb+=r.jitterBufferDelay||0;
+              aJbCount+=r.jitterBufferEmittedCount||0;
+            }});}
+        const now=Date.now(),dt=prevAt?(now-prevAt)/1000:2;
+        let jitterMs=null,jbTargetMs=null,jbMinMs=null,audioJbMs=null,
+            decodeMs=null,fps=null;
+        if(prev&&jbCount>prev.jbCount){
+          const n=jbCount-prev.jbCount;
+          jitterMs=Math.round((jbDelay-prev.jbDelay)/n*1000);
+          jbTargetMs=Math.round((jbTgt-prev.jbTgt)/n*1000);
+          jbMinMs=Math.round((jbMin-prev.jbMin)/n*1000);}
+        if(prev&&aJbCount>prev.aJbCount)
+          audioJbMs=Math.round((aJb-prev.aJb)/(aJbCount-prev.aJbCount)*1000);
+        if(prev&&decoded>prev.decoded){
+          fps=Math.round((decoded-prev.decoded)/dt);
+          decodeMs=Math.round((decodeTime-prev.decodeTime)/
+            (decoded-prev.decoded)*1000);}
+        prev={jbDelay,jbCount,jbTgt,jbMin,decoded,decodeTime,aJb,aJbCount};
+        prevAt=now;
         if(jitterMs!==null)viewerJb=jitterMs;
-        send({type:"viewer_stats",jitterMs,rttMs:inputRtt,fps,
-          freeze,lost});
-      }catch(_){}},5000);};
+        send({type:"viewer_stats",jitterMs,jbTargetMs,jbMinMs,audioJbMs,
+          decodeMs,netRttMs:netRtt,rttMs:inputRtt,fps,freeze,lost});
+      }catch(_){}},2000);};
   ws.onclose=()=>{if(_ws===ws)_ws=null;if(!window.__orbitDead)setTimeout(connectInput,1000);};
   ws.onerror=()=>{try{ws.close();}catch(_){}};
 }
@@ -625,7 +646,7 @@ setInterval(()=>{const g=navigator.getGamepads&&navigator.getGamepads()[0];if(!g
       if(!t.ok)throw new Error(t.error||"token failed");
       const {SkyWayContext,SkyWayRoom}=skyway_room;
       const context=await SkyWayContext.Create(t.token);
-      const room=await SkyWayRoom.FindOrCreate(context,{type:"sfu",name:t.room});
+      const room=await SkyWayRoom.FindOrCreate(context,{type:"p2p",name:t.room});
       const me=await room.join({name:t.member});
       window.__skyMe=me;window.__skyCtx=context;
       if(window.__orbitDead){try{await me.leave();}catch(_){}return;}

@@ -133,7 +133,11 @@ export class SkyWayBridge {
       staleDropped: 0, batchRecords: 0, batchSpanMs: 0, pacerDropped: 0,
       audioPeak: 0, audioSilentBlocks: 0, inputLegMs: null, inputLegMaxMs: 0,
       viewerJitterMs: null, viewerFreeze: 0, viewerLost: 0,
-      viewerRttMs: null, viewerFps: null, supersededViewers: 0 };
+      viewerRttMs: null, viewerFps: null, supersededViewers: 0,
+      viewerJbTargetMs: null, viewerJbMinMs: null,
+      viewerAudioJbMs: null, viewerDecodeMs: null,
+      viewerNetRttMs: null, playoutExtVideo: null,
+      playoutExtAudio: null };
     this.inputConns = new Set(); // live viewer input sockets (newest wins)
     this.paceQueue = []; // {packet, due} RTP pacer (burst smoothing)
     this.paceNextDue = 0;
@@ -159,6 +163,15 @@ export class SkyWayBridge {
     this.audioPublished = false;
     this.audioError = null;
     this.dataPublished = false;
+    // Playout-delay RTP extension (2026-12-25): log showed viewer JB
+    // ratcheting 71->178->226ms while jitterBufferTarget=0 -- that hint
+    // is a floor, it cannot pull a grown buffer down. The sender-side
+    // playout-delay extension (min=max=0) is the authoritative override
+    // Chrome obeys. Negotiated extension IDs are discovered from the
+    // actual peer connections the SkyWay SDK creates.
+    this._pcs = [];
+    this.playoutIds = { video: null, audio: null };
+    this._playoutRefreshAt = 0;
   }
 
   addLog(kind, msg) {
@@ -378,7 +391,11 @@ export class SkyWayBridge {
             `audio+${d("audioBlocks")} audioPeak=${st.audioPeak} ` +
             `rtp+${d("rtpPackets")} input+${d("inputEvents")} ` +
             `viewers=${this.viewers || 0} owner=${this.owner} ` +
-            `viewerJB=${st.viewerJitterMs}ms viewerRTT=${st.viewerRttMs}ms ` +
+            `viewerJB=${st.viewerJitterMs}ms jbTgt=${st.viewerJbTargetMs}ms ` +
+            `jbMin=${st.viewerJbMinMs}ms audioJB=${st.viewerAudioJbMs}ms ` +
+            `decode=${st.viewerDecodeMs}ms netRTT=${st.viewerNetRttMs}ms ` +
+            `playoutExt=v${st.playoutExtVideo}/a${st.playoutExtAudio} ` +
+            `viewerRTT=${st.viewerRttMs}ms ` +
             `viewerFps=${st.viewerFps} freeze=${st.viewerFreeze} ` +
             `lost=${st.viewerLost}`);
         }
@@ -428,8 +445,11 @@ export class SkyWayBridge {
       stage("polyfill");
       const { installPolyfill } = await import("werift/polyfill");
       const { useOPUS, useH264, MediaStreamTrack, H264Packetizer,
-        RtpPacket, RtpHeader, PictureLossIndication, FullIntraRequest } =
+        RtpPacket, RtpHeader, PictureLossIndication, FullIntraRequest,
+        RTCRtpHeaderExtensionParameters } =
         await import("werift");
+      const playoutExt = () => new RTCRtpHeaderExtensionParameters({
+        uri: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay" });
       try {
         installPolyfill({
           mediaRegister: [],
@@ -438,9 +458,26 @@ export class SkyWayBridge {
               audio: [useOPUS({ parameters: "minptime=10;useinbandfec=1;stereo=1" })],
               video: [useH264()],
             },
+            headerExtensions: {
+              audio: [playoutExt()],
+              video: [playoutExt()],
+            },
           },
         });
       } catch (e) { /* already installed on rejoin */ }
+      // Record every PC the SDK creates so the negotiated playout-delay
+      // extension ID can be read from sender parameters / SDP.
+      try {
+        const Orig = globalThis.RTCPeerConnection;
+        if (Orig && !Orig.__orbitWrapped) {
+          const pcs = this._pcs;
+          class Wrapped extends Orig {
+            constructor(...a) { super(...a); pcs.push(this); }
+          }
+          Wrapped.__orbitWrapped = true;
+          globalThis.RTCPeerConnection = Wrapped;
+        }
+      } catch (e) { /* extension stamping falls back to undiscovered */ }
       this._werift = { MediaStreamTrack, H264Packetizer, RtpPacket, RtpHeader };
       const { SkyWayContext, SkyWayRoom, SkyWayStreamFactory,
         LocalVideoStream, LocalAudioStream } =
@@ -449,8 +486,11 @@ export class SkyWayBridge {
       context = await SkyWayContext.Create(t.token,
         { log: { level: "disable" } });
       stage("room");
+      // P2P, not SFU: one viewer only (single-session guard), so the
+      // SFU hop and its forwarding queue are pure added latency, and
+      // the playout-delay extension negotiates end-to-end.
       const room = await SkyWayRoom.FindOrCreate(context,
-        { type: "sfu", name: t.room });
+        { type: "p2p", name: t.room });
       stage("join");
       me = await room.join({ name: t.member,
         preventAutoLeaveOnBeforeUnload: true });
@@ -467,14 +507,15 @@ export class SkyWayBridge {
         }
       });
       stage("publish-video");
-      // maxSubscribers must not exceed the token's maxSubscribersLimit (4
-      // in server.mjs issueToken). The SDK default is 10, and SFU
-      // startForwarding with 10 > limit 4 fails as a bare "internal".
-      await me.publish(new LocalVideoStream(videoTrack), {
+      const videoPub = await me.publish(new LocalVideoStream(videoTrack), {
         codecCapabilities: [{ mimeType: "video/h264" }],
         encodings: [{ maxBitrate: 15_000_000, maxFramerate: 60 }],
-        maxSubscribers: 4,
         metadata: JSON.stringify({ type: "ps5", source: "orbit-bridge" }),
+      });
+      videoPub.onSubscribed?.add(() => {
+        this.log("[bridge] video subscribed (P2P)");
+        this.requestKeyframe(true);
+        setTimeout(() => this.refreshPlayoutIds(), 500).unref?.();
       });
       // Audio/data publish failures must not kill the video join: publish
       // them non-fatally and retry audio in the background.
@@ -482,7 +523,6 @@ export class SkyWayBridge {
       const publishAudio = async () => {
         await me.publish(new LocalAudioStream(audioTrack), {
           codecCapabilities: [{ mimeType: "audio/opus" }],
-          maxSubscribers: 4, // token maxSubscribersLimit; SDK default 10 fails
         });
         this.audioPublished = true; this.audioError = null;
         this.log("[bridge] SkyWay audio published");
@@ -554,6 +594,56 @@ export class SkyWayBridge {
     } finally { this.joining = null; }
   }
 
+  // Discover negotiated playout-delay extension IDs from sender
+  // parameters, falling back to extmap lines in local/remote SDP.
+  refreshPlayoutIds() {
+    const URI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+    for (const pc of this._pcs) {
+      try {
+        for (const sender of pc.getSenders?.() || []) {
+          const kind = sender.track?.kind;
+          if (kind !== "video" && kind !== "audio") continue;
+          const ext = sender.getParameters?.().headerExtensions
+            ?.find((e) => e.uri === URI);
+          if (ext?.id) this.playoutIds[kind] = ext.id;
+        }
+        for (const desc of [pc.localDescription, pc.remoteDescription]) {
+          const sdp = desc?.sdp;
+          if (!sdp) continue;
+          let kind = null;
+          for (const line of sdp.split(/\r?\n/)) {
+            const m = line.match(/^m=(audio|video)\b/);
+            if (m) kind = m[1];
+            const x = line.match(/^a=extmap:(\d+)(?:\/\S+)?\s+(\S+)/);
+            if (x && kind && x[2] === URI)
+              this.playoutIds[kind] = Number(x[1]);
+          }
+        }
+      } catch (e) { /* PC may be closed */ }
+    }
+    if (this.stats.playoutExtVideo !== this.playoutIds.video ||
+        this.stats.playoutExtAudio !== this.playoutIds.audio) {
+      this.stats.playoutExtVideo = this.playoutIds.video;
+      this.stats.playoutExtAudio = this.playoutIds.audio;
+      this.log(`[bridge] playout-delay ext ids video=${this.playoutIds.video} ` +
+        `audio=${this.playoutIds.audio}`);
+    }
+  }
+
+  // Stamp min=max=0 (3 zero bytes, 10ms units) on an RTP packet.
+  stampPlayout(packet, kind) {
+    if (!this.playoutIds[kind] &&
+        Date.now() - this._playoutRefreshAt > 1000) {
+      this._playoutRefreshAt = Date.now();
+      this.refreshPlayoutIds();
+    }
+    const id = this.playoutIds[kind];
+    if (!id || !packet?.header) return;
+    packet.header.extensions = (packet.header.extensions || [])
+      .filter((e) => e.id !== id);
+    packet.header.extensions.push({ id, payload: Buffer.alloc(3) });
+  }
+
   onViewerData(d, conn = null) {
     let ev;
     try { ev = JSON.parse(typeof d === "string" ? d : d.toString()); }
@@ -569,6 +659,11 @@ export class SkyWayBridge {
         this.stats.viewerFps = num(e.fps);
         this.stats.viewerFreeze = num(e.freeze) ?? this.stats.viewerFreeze;
         this.stats.viewerLost = num(e.lost) ?? this.stats.viewerLost;
+        this.stats.viewerJbTargetMs = num(e.jbTargetMs);
+        this.stats.viewerJbMinMs = num(e.jbMinMs);
+        this.stats.viewerAudioJbMs = num(e.audioJbMs);
+        this.stats.viewerDecodeMs = num(e.decodeMs);
+        this.stats.viewerNetRttMs = num(e.netRttMs);
         continue;
       }
       if (e.type === "ping") {
@@ -642,7 +737,11 @@ export class SkyWayBridge {
     // of arrival (bounded latency, no GOP break), and rebase after a
     // >120ms arrival gap so a stall does not add permanent delay.
     const now = Date.now();
-    if (!this.nextVideoTs || now - (this.lastVideoArrival || 0) > 80)
+    // Never carry schedule debt: if the virtual clock is more than one
+    // frame ahead of arrival, rebase to arrival instead of compressing
+    // gradually (debt is playout delay the viewer reproduces).
+    if (!this.nextVideoTs || now - (this.lastVideoArrival || 0) > 80 ||
+        this.nextVideoTs / 90 - now > 17)
       this.nextVideoTs = Math.floor(now * 90);
     const ts = this.nextVideoTs >>> 0;
     const aheadMs = this.nextVideoTs / 90 - now;
@@ -678,6 +777,7 @@ export class SkyWayBridge {
     }
     const spanMs = Math.max(1, bytes * 8 / 96_000);
     packets.forEach((p, i) => {
+      this.stampPlayout(p, "video");
       this.paceQueue.push({ p, due: startDue + spanMs * i / packets.length });
     });
     this.paceNextDue = startDue + spanMs;
@@ -723,7 +823,9 @@ export class SkyWayBridge {
       timestamp: this.audioTs >>> 0, ssrc: 0x50533541,
     });
     this.audioTs = (this.audioTs + 960) >>> 0;
-    this.skyway.audioTrack.writeRtp(new RtpPacket(header, Buffer.from(opus)));
+    const packet = new RtpPacket(header, Buffer.from(opus));
+    this.stampPlayout(packet, "audio");
+    this.skyway.audioTrack.writeRtp(packet);
     this.stats.audioRtp = (this.stats.audioRtp || 0) + 1;
   }
 }
