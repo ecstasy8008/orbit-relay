@@ -137,7 +137,8 @@ export class SkyWayBridge {
       viewerJbTargetMs: null, viewerJbMinMs: null,
       viewerAudioJbMs: null, viewerDecodeMs: null,
       viewerNetRttMs: null, playoutExtVideo: null,
-      playoutExtAudio: null };
+      playoutExtAudio: null, videoBytes: 0, keyframeBytesMax: 0,
+      auBytesMax: 0 };
     this.inputConns = new Set(); // live viewer input sockets (newest wins)
     this.paceQueue = []; // {packet, due} RTP pacer (burst smoothing)
     this.paceNextDue = 0;
@@ -388,6 +389,8 @@ export class SkyWayBridge {
           const d = (k) => st[k] - (this._snap[k] || 0);
           this.addLog("ps5", `live mode=${this.senderMode} ` +
             `videoAu+${d("videoAu")} dropped+${d("videoDropped")} ` +
+            `mbps=${(d("videoBytes") * 8 / 1e7).toFixed(1)} ` +
+            `auMax=${st.auBytesMax} kfMax=${st.keyframeBytesMax} ` +
             `audio+${d("audioBlocks")} audioPeak=${st.audioPeak} ` +
             `rtp+${d("rtpPackets")} input+${d("inputEvents")} ` +
             `viewers=${this.viewers || 0} owner=${this.owner} ` +
@@ -706,6 +709,10 @@ export class SkyWayBridge {
 
   onVideo(au, keyframe, tsUs) {
     this.stats.videoAu++;
+    this.stats.videoBytes += au.length;
+    if (au.length > this.stats.auBytesMax) this.stats.auBytesMax = au.length;
+    if (keyframe && au.length > this.stats.keyframeBytesMax)
+      this.stats.keyframeBytesMax = au.length;
     // Cache SPS/PPS (NAL 7/8) for IDR completion.
     const nals = splitAnnexB(au);
     const sps = nals.filter((n) => (n[0] & 31) === 7);
@@ -767,26 +774,30 @@ export class SkyWayBridge {
     const now = Date.now();
     let bytes = 0;
     for (const p of packets) bytes += p.payload?.length || 1200;
-    // GTA congestion fix (2026-12-25): complex scenes saturate the
-    // 15Mbps capture; bursting at 96Mbps built a network queue
-    // (viewer JB target 173ms, fps 4, freeze 76, ping RTT 866ms).
-    // Pace near the stream rate so the queue lives here, where stale
-    // AUs can be dropped, instead of in the network. Keyframes clear
-    // queued deltas and are never dropped.
+    // FPS collapse fix (2026-12-25 07:32, log-measured): pacing at
+    // 20Mbps serialized each GTA keyframe (~500KB) over ~200ms;
+    // every following P-frame then exceeded the 50ms queue cap, was
+    // dropped, and set awaitingKeyframe, gating ALL P-frames until
+    // the next IDR. Log: dropped ~590/600 AUs per 10s, viewer fps
+    // 1-5. A pacer must never gate the GOP. Pace fast (96Mbps,
+    // Chiaki-style immediate send), cap queue delay at 100ms by
+    // discarding queued deltas only, keep forwarding new AUs even
+    // after a drop (brief artifact until IDR beats 1fps), and
+    // request an IDR to resync.
     if (keyframe && this.paceQueue.length) {
       this.stats.pacerDropped += this.paceQueue.length;
       this.paceQueue = [];
       this.paceNextDue = now;
     }
-    const startDue = Math.max(now, this.paceNextDue || 0);
-    if (!keyframe && startDue - now > 50) {
-      this.stats.pacerDropped++;
-      this.stats.videoDropped++;
-      this.awaitingKeyframe = true;
+    let startDue = Math.max(now, this.paceNextDue || 0);
+    if (!keyframe && startDue - now > 100) {
+      this.stats.pacerDropped += this.paceQueue.length;
+      this.paceQueue = [];
+      this.paceNextDue = now;
+      startDue = now;
       this.requestKeyframe();
-      return;
     }
-    const spanMs = Math.max(1, bytes * 8 / 20_000);
+    const spanMs = Math.max(1, bytes * 8 / 96_000);
     packets.forEach((p, i) => {
       this.stampPlayout(p, "video");
       this.paceQueue.push({ p, due: startDue + spanMs * i / packets.length });
