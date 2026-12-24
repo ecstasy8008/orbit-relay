@@ -162,6 +162,7 @@ export class SkyWayBridge {
       data_published: this.dataPublished,
       sender_mode: this.senderMode,
       input_owner: this.owner,
+      viewers: this.viewers || 0,
       ...this.stats,
     };
   }
@@ -214,6 +215,26 @@ export class SkyWayBridge {
   attach(httpServer) {
     httpServer.on("upgrade", (req, socket) => {
       const url = new URL(req.url, "http://x");
+      if (url.pathname === "/relay/input/ws") {
+        // Viewer input channel. SFU rooms prohibit DataStream publish, so
+        // input cannot ride SkyWay; it comes here instead (URL-only viewer
+        // policy, same as the WS relay). No token: browsers cannot set
+        // headers on WebSocket, and the viewer page itself is the gate.
+        const conn = wsAccept(req, socket); if (!conn) return;
+        this.viewers = (this.viewers || 0) + 1;
+        this.requestKeyframe(true);
+        conn.onmessage = (op, msg) => {
+          if (op === 1) this.onViewerData(msg.toString());
+        };
+        conn.onclose = () => {
+          this.viewers = Math.max(0, (this.viewers || 1) - 1);
+          if (!this.viewers) { // last viewer gone: no ghost input
+            this.deliver([{ type: "neutral" }]);
+            if (this.owner === "browser") this.setOwner(null);
+          }
+        };
+        return;
+      }
       if (url.pathname !== "/relay/ingest/ws") return; // not ours
       if (!tokenOk(req.headers["x-agent-token"])) {
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n"); return socket.destroy();
@@ -352,18 +373,6 @@ export class SkyWayBridge {
         }, 5000);
         retry.unref?.();
       }
-      stage("publish-data");
-      let data = null;
-      try {
-        data = await SkyWayStreamFactory.createDataStream(
-          { ordered: false, maxRetransmits: 0 });
-        await me.publish(data);
-        this.dataPublished = true;
-      } catch (e) {
-        this.dataPublished = false;
-        this.log("[bridge] data publish failed (video continues): " +
-          SkyWayBridge.errDetail(e));
-      }
       const subscribeData = async (pub) => {
         if (pub.publisher.id === me.id || pub.contentType !== "data") return;
         const { stream } = await me.subscribe(pub.id);
@@ -385,11 +394,11 @@ export class SkyWayBridge {
       const OpusScript = require("opusscript");
       this.opus = new OpusScript(48000, 2, OpusScript.Application.AUDIO);
       try { this.opus.setBitrate(128000); } catch {}
-      this.skyway = { context, room, me, videoTrack, audioTrack, data,
+      this.skyway = { context, room, me, videoTrack, audioTrack,
         roomName: t.room };
       stage("joined");
       this.log(`[bridge] SkyWay joined room=${t.room} member=${t.member}` +
-        ` audio=${this.audioPublished} data=${this.dataPublished}`);
+        ` audio=${this.audioPublished}`);
       this.requestKeyframe(true);
       return this.skyway;
     })();
@@ -421,7 +430,10 @@ export class SkyWayBridge {
     const events = Array.isArray(ev?.events) ? ev.events : [ev];
     for (const e of events) {
       if (!e || typeof e !== "object") continue;
-      if (e.type === "heartbeat") continue;
+      if (e.type === "heartbeat") {
+        if (this.owner === "browser") this.ownerLastAt = Date.now();
+        continue;
+      }
       if (e.type === "request_keyframe") { this.requestKeyframe(); continue; }
       if (this.owner !== "browser") this.setOwner("browser");
       else this.ownerLastAt = Date.now();

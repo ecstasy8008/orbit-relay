@@ -66,6 +66,17 @@ const server = http.createServer((req, res) => {
     req.on("error", () => json(400, { ok: false }));
     return;
   }
+  if (url.pathname === "/relay/input" && req.method === "POST") {
+    // Viewer input fallback when its WS is down (single event JSON).
+    const chunks = []; let size = 0;
+    req.on("data", (c) => { size += c.length; if (size <= 65536) chunks.push(c); });
+    req.on("end", () => {
+      bridge.onViewerData(Buffer.concat(chunks).toString());
+      json(200, { ok: true });
+    });
+    req.on("error", () => json(400, { ok: false }));
+    return;
+  }
   if (url.pathname === "/skyway/token") {
     const role = url.searchParams.get("role") === "publisher" ? "ps5" : "viewer";
     const t = issueToken(role, Math.floor(Date.now() / 1000),

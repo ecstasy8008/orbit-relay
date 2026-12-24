@@ -1,96 +1,569 @@
 <!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>ORBIT SkyWay Viewer</title>
+<title>ORBIT SkyWay — Viewer</title>
 <style>
+/* Touch-controls layout: sizes in dp, scaled by --dp (400dp
+   reference height). Colors: control_primary #22ffffff,
+   control_pressed #88ffffff. */
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;height:100dvh;background:#000;color:#eee;font-family:sans-serif;overflow:hidden;touch-action:none;user-select:none}
-#video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#111}
-#status{position:fixed;top:.4rem;left:50%;transform:translateX(-50%);z-index:9;background:rgba(0,0,0,.55);
- color:#cfc;font-size:.72rem;padding:.15rem .6rem;border-radius:999px;white-space:nowrap;max-width:96vw;overflow:hidden;text-overflow:ellipsis}
-button.ctl{position:fixed;z-index:5;background:rgba(255,255,255,.13);color:#fff;border:1px solid rgba(255,255,255,.25);
- border-radius:50%;width:56px;height:56px;font-size:.8rem;touch-action:none}
-button.ctl.on{background:rgba(255,255,255,.53)}
-.small{width:44px;height:44px;font-size:.62rem}
-#fs{position:fixed;bottom:.5rem;left:50%;transform:translateX(-50%);z-index:9;background:rgba(28,28,28,.6);
- color:#ffd75e;border:1px solid #c9a227;border-radius:999px;padding:.3rem .9rem}
-.stick{position:fixed;bottom:70px;width:110px;height:110px;border-radius:50%;border:1px solid rgba(255,255,255,.3);
- background:rgba(255,255,255,.07);z-index:4;touch-action:none}
-.stick i{position:absolute;left:35px;top:35px;width:40px;height:40px;border-radius:50%;background:rgba(255,255,255,.35)}
-#ls{left:18px}#rs{right:18px}
+:root{--dp:calc(100dvh/400);--primary:rgba(255,255,255,.133);--pressed:rgba(255,255,255,.533);--sal:env(safe-area-inset-left,0px);--sar:env(safe-area-inset-right,0px);--sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px)}
+html,body{margin:0;height:100dvh;width:100dvw;background:#000;overflow:hidden;
+font-family:sans-serif;color:#eee;user-select:none;-webkit-user-select:none;touch-action:none;overscroll-behavior:none;-webkit-touch-callout:none}
+#stage{position:fixed;inset:0;width:100dvw;height:100dvh;background:#000;touch-action:none}
+#screen-h264{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;
+background:#111;touch-action:none;pointer-events:none}
+#screen-h264{display:block}
+#status{position:absolute;top:calc(.35rem + var(--sat));left:50%;transform:translateX(-50%);z-index:40;
+color:#cfc;font-size:clamp(.62rem,2.4vmin,.75rem);background:rgba(0,0,0,.45);padding:.12rem .55rem;
+border-radius:999px;pointer-events:none;white-space:nowrap;max-width:96vw;overflow:hidden;text-overflow:ellipsis}
+#rotate-hint{display:none;position:absolute;top:2rem;left:50%;transform:translateX(-50%);
+z-index:40;color:#ffd75e;font-size:.85rem;background:rgba(0,0,0,.55);
+padding:.2rem .7rem;border-radius:999px;pointer-events:none}
+@media (orientation:portrait){#rotate-hint{display:block}
+#stage{inset:auto;left:50%;top:50%;transform:translate(-50%,-50%);
+width:100dvw;height:56.25dvw;max-height:100dvh;--dp:calc(56.25dvw/400)}}
+#btn-fullscreen{position:absolute;bottom:calc(56*var(--dp) + var(--sab));left:50%;transform:translateX(-50%);
+z-index:41;background:rgba(28,28,28,.55);color:#ffd75e;border:1px solid rgba(201,162,39,.8);
+border-radius:999px;padding:.25rem .8rem;font-size:.8rem;cursor:pointer;touch-action:none}
+body.fs #btn-fullscreen{display:none} /* in fullscreen it only invites PS mis-taps */
+#btn-mute{position:absolute;bottom:calc(56*var(--dp) + var(--sab) + 2.1rem);left:50%;transform:translateX(-50%);
+z-index:41;background:rgba(28,28,28,.55);color:#ffd75e;border:1px solid rgba(201,162,39,.8);
+border-radius:999px;padding:.25rem .8rem;font-size:.8rem;cursor:pointer;touch-action:none}
+.ctl{position:absolute;z-index:20;touch-action:none;background:none;border:none;padding:0;cursor:pointer}
+.ctl svg{display:block;width:100%;height:100%}
+.ctl svg path{fill:var(--primary)}
+.ctl.pressed svg path{fill:var(--pressed)}
+/* Shoulders: L2/R2 88x80dp at corners (pad 16/8), L1/R1 80x80dp marginTop32 marginSide40 pad8 */
+#btn-l2{top:var(--sat);left:var(--sal);width:calc(88*var(--dp));height:calc(80*var(--dp));padding:calc(8*var(--dp)) calc(8*var(--dp)) calc(8*var(--dp)) calc(16*var(--dp))}
+#btn-r2{top:var(--sat);right:var(--sar);width:calc(88*var(--dp));height:calc(80*var(--dp));padding:calc(8*var(--dp)) calc(16*var(--dp)) calc(8*var(--dp)) calc(8*var(--dp))}
+#btn-l1{top:calc(32*var(--dp) + var(--sat));left:calc(40*var(--dp) + var(--sal));width:calc(80*var(--dp));height:calc(80*var(--dp));padding:calc(8*var(--dp))}
+#btn-r1{top:calc(32*var(--dp) + var(--sat));right:calc(40*var(--dp) + var(--sar));width:calc(80*var(--dp));height:calc(80*var(--dp));padding:calc(8*var(--dp))}
+/* Share/Options 48dp pad8, marginSide32 from L2/R2 */
+#btn-create{top:var(--sat);left:calc(120*var(--dp) + var(--sal));width:calc(48*var(--dp));height:calc(48*var(--dp));padding:calc(8*var(--dp))}
+#btn-options{top:var(--sat);right:calc(120*var(--dp) + var(--sar));width:calc(48*var(--dp));height:calc(48*var(--dp));padding:calc(8*var(--dp))}
+/* Touchpad: marginTop32, maxWidth300dp, ratio 1920:942, centered.
+   The center touch area is fully transparent: no fill/border/label/icon,
+   input only. Pressed feedback is a barely-visible tint while touching. */
+#touchpad{top:calc(32*var(--dp));left:50%;transform:translateX(-50%);
+width:min(calc(300*var(--dp)),60dvw);aspect-ratio:1920/942;z-index:15;
+background:transparent;border:none;border-radius:calc(16*var(--dp))}
+#touchpad.pressed{background:rgba(255,255,255,.05)}
+/* DPad 160dp pad16 marginLeft16, vertically centered */
+#dpad{left:calc(16*var(--dp) + var(--sal));top:50%;transform:translateY(-50%);
+width:calc(160*var(--dp));height:calc(160*var(--dp));padding:calc(16*var(--dp))}
+#dpad .arm{fill:var(--primary)}
+#dpad .arm.on{fill:var(--pressed)}
+/* Face buttons 176dp, marginRight32 marginBottom32, vertically centered;
+   glyph 48dp via padding 64/24/16 */
+#face-buttons{right:calc(32*var(--dp) + var(--sar));top:50%;transform:translateY(calc(-50% - 16*var(--dp)));
+width:calc(176*var(--dp));height:calc(176*var(--dp))}
+#face-buttons .ctl{position:absolute;pointer-events:none} /* container does sector hit-testing */
+#face-buttons [data-btn="cross"]{left:0;right:0;bottom:0;height:calc(88*var(--dp));
+padding:calc(24*var(--dp)) calc(64*var(--dp)) calc(16*var(--dp))}
+#face-buttons [data-btn="triangle"]{left:0;right:0;top:0;height:calc(88*var(--dp));
+padding:calc(16*var(--dp)) calc(64*var(--dp)) calc(24*var(--dp))}
+#face-buttons [data-btn="circle"]{right:0;top:0;bottom:0;width:calc(88*var(--dp));
+padding:calc(64*var(--dp)) calc(16*var(--dp)) calc(64*var(--dp)) calc(24*var(--dp))}
+#face-buttons [data-btn="square"]{left:0;top:0;bottom:0;width:calc(88*var(--dp));
+padding:calc(64*var(--dp)) calc(24*var(--dp)) calc(64*var(--dp)) calc(16*var(--dp))}
+/* L3/R3 64dp bottom corners; PS 48dp pad8 bottom center */
+#btn-l3{left:var(--sal);bottom:var(--sab);width:calc(64*var(--dp));height:calc(64*var(--dp))}
+#btn-r3{right:var(--sar);bottom:var(--sab);width:calc(64*var(--dp));height:calc(64*var(--dp))}
+#btn-ps{left:50%;transform:translateX(-50%);bottom:var(--sab);width:calc(48*var(--dp));
+height:calc(48*var(--dp));padding:calc(8*var(--dp));z-index:25}
+/* Floating sticks: zones = lower half below dpad/face, invisible until touch.
+   Base diameter 160dp (radius48+handle32), handle 64dp, travel 48dp. */
+.stickzone{position:absolute;bottom:0;width:50%;height:46%;z-index:10;touch-action:none}
+#left-stick{left:0}#right-stick{right:0}
+.stickbase,.stickhandle{position:absolute;border-radius:50%;pointer-events:none;display:none}
+#btn-ps.pressed svg path{fill:rgba(255,255,255,.85)}
+.stickbase{width:calc(160*var(--dp));height:calc(160*var(--dp));background:var(--primary)}
+.stickhandle{width:calc(64*var(--dp));height:calc(64*var(--dp));background:var(--pressed)}
 </style></head><body>
-<video id="video" autoplay playsinline></video><audio id="audio" autoplay></audio>
-<div id="status">接続中…</div><button id="fs">全画面</button>
-<div class="stick" id="ls"><i></i></div><div class="stick" id="rs"><i></i></div>
+<div id="stage">
+<video id="screen-h264" autoplay playsinline muted aria-label="PS5 screen"></video><audio id="remote-audio" autoplay></audio>
+<div id="status">接続中…</div>
+<div id="rotate-hint">端末を横向きにしてください</div>
+<button id="btn-fullscreen" aria-label="fullscreen landscape">⛶ 全画面・横画面</button>
+<button id="btn-mute" aria-label="audio mute toggle">音声 ON</button>
+<div class="stickzone" id="left-stick" data-stick="left_stick"><div class="stickbase"></div><div class="stickhandle"></div></div>
+<div class="stickzone" id="right-stick" data-stick="right_stick"><div class="stickbase"></div><div class="stickhandle"></div></div>
+<div class="ctl" id="touchpad" aria-label="touchpad"></div>
+<div class="ctl" id="dpad" aria-label="dpad"><svg class="dpad-svg" viewBox="0 0 135.46667 135.46667" aria-hidden="true"><path class="arm arm-up" d="M45.244,0L45.244,36.263L62.162,53.181l11.144,0L90.223,36.263L90.223,0Z"/><path class="arm arm-left" d="M0,45.244L0,90.223L36.263,90.223L53.181,73.305L53.181,62.162L36.263,45.244Z"/><path class="arm arm-right" d="M99.203,45.244 L82.285,62.162l0,11.144L99.203,90.223L135.467,90.223L135.467,45.244Z"/><path class="arm arm-down" d="M62.162,82.285 L45.244,99.203L45.244,135.467L90.223,135.467L90.223,99.203L73.305,82.285Z"/></svg></div>
+<div class="ctl" id="face-buttons">
+<button class="ctl" data-btn="triangle" aria-label="triangle"><svg class="glyph" viewBox="0 0 135.46666 135.46667" aria-hidden="true"><path d="M67.733,0A67.733,67.733 0,0 0,0 67.733,67.733 67.733,46.804 0,0 67.733,135.467 67.733,67.733 0,0 0,135.467 67.733,67.733 67.733,133.241 0,0 67.733,0ZM67.732,9.576 L112.6,87.287 118.1,96.812L17.367,96.812ZM67.734,34.977 L39.365,84.111l56.737,0z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" data-btn="circle" aria-label="circle"><svg class="glyph" viewBox="0 0 135.46666 135.46667" aria-hidden="true"><path d="M67.733,0A67.733,67.733 0,0 0,0 67.733,67.733 67.733,46.804 0,0 67.733,135.467 67.733,67.733 0,0 0,135.467 67.733,67.733 67.733,133.241 0,0 67.733,0ZM67.732,14.801c29.158,0 52.934,23.775 52.934,52.934 0,29.158 -23.775,52.932 -52.934,52.932 -29.158,0 -52.932,-23.773 -52.932,-52.932 0,-29.158 23.773,-52.934 52.932,-52.934zM67.732,27.502c-22.295,0 -40.23,17.938 -40.23,40.233 0,22.295 17.935,40.231 40.23,40.231 22.295,0 40.233,-17.936 40.233,-40.231 0,-22.295 -17.938,-40.233 -40.233,-40.233z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" data-btn="cross" aria-label="cross"><svg class="glyph" viewBox="0 0 135.46666 135.46667" aria-hidden="true"><path d="M67.733,0A67.733,67.733 0,0 0,0 67.733,67.733 67.733,46.804 0,0 67.733,135.467 67.733,67.733 0,0 0,135.467 67.733,67.733 67.733,133.241 0,0 67.733,0ZM33.309,24.328 L67.733,58.753 102.158,24.328 111.138,33.309 76.714,67.733 111.138,102.158 102.158,111.138 67.733,76.714 33.309,111.138 24.328,102.158 58.753,67.733 24.328,33.309Z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" data-btn="square" aria-label="square"><svg class="glyph" viewBox="0 0 135.46666 135.46667" aria-hidden="true"><path d="m67.733,0c-43.925,-1.668 -79.229,46.32 -64.708,87.75 11.396,42.428 67.652,62.049 102.953,35.886 37.18,-23.426 39.288,-82.963 3.859,-108.96 -11.851,-9.454 -26.946,-14.714 -42.104,-14.676zM25.401,25.401c28.222,0 56.444,0 84.666,0 0,28.222 0,56.444 0,84.666 -28.222,0 -56.444,0 -84.666,0 0,-28.222 0,-56.444 0,-84.666zM37.277,37.277c0,20.304 0,40.608 0,60.912 20.304,0 40.608,0 60.912,0 0,-20.304 0,-40.608 0,-60.912 -20.304,0 -40.608,0 -60.912,0z" fill-rule="evenodd"/></svg></button>
+</div>
+<button class="ctl" id="btn-l2" data-btn="l2" aria-label="L2"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="m27.6526,0a27.7366,27.7366 88.4859,0 0,-19.5285 8.1241,27.7366 27.7366,88.4859 0,0 0,39.2255L28.5078,67.7333 67.7333,28.5078 47.3496,8.1241A27.7366,27.7366 88.4859,0 0,27.6526 0ZM34.9017,15.1846c2.1235,0 3.8172,0.5309 5.0803,1.5927 1.2631,1.0618 1.8945,2.4804 1.8945,4.2561 0,0.8421 -0.1602,1.6432 -0.4806,2.403 -0.3112,0.7506 -0.8832,1.6383 -1.7162,2.6634 -0.2288,0.2654 -0.9563,1.034 -2.1828,2.3063 -1.2265,1.2631 -2.9565,3.0342 -5.1899,5.3134l9.6795,0l0,2.3342l-13.0157,0l0,-2.3342c1.0526,-1.0892 2.4851,-2.549 4.2974,-4.3796 1.8215,-1.8398 2.9655,-3.025 3.4323,-3.5559 0.8879,-0.9977 1.5058,-1.84 1.8536,-2.5265 0.357,-0.6956 0.5354,-1.3777 0.5354,-2.0459 0,-1.0892 -0.3846,-1.9769 -1.1534,-2.6634 -0.7597,-0.6865 -1.7526,-1.0299 -2.9791,-1.0299 -0.8695,-0 -1.7898,0.1511 -2.76,0.4532 -0.9611,0.3021 -1.9908,0.7598 -3.0892,1.373L29.1078,16.5437c1.1167,-0.4485 2.1603,-0.7871 3.1306,-1.016 0.9702,-0.2288 1.8579,-0.3431 2.6634,-0.3431zM14.0053,15.5551l2.7735,0l0,18.1643l9.9813,0l0,2.3342L14.0053,36.0536Z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-l1" data-btn="l1" aria-label="L1"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="M39.2255,0 L0,39.2255 20.3838,59.6093a27.7366,27.7366 88.4859,0 0,39.2255 0,27.7366 27.7366,88.4859 0,0 0,-39.2255zM25.4129,29.4287l2.7735,0l0,18.1643l9.9818,0l0,2.3342L25.4129,49.9272ZM46.3098,29.4287l2.7735,0l0,18.1643l4.5305,0l0,2.3342l-11.8076,0l0,-2.3342l4.531,0l0,-15.6383l-4.9289,0.9886l0,-2.5259z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-r2" data-btn="r2" aria-label="R2"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="M20.3838,8.1241 L0,28.5078 39.2255,67.7333 59.6093,47.3496a27.7366,27.7366 88.4859,0 0,0 -39.2255,27.7366 27.7366,88.4859 0,0 -39.2255,0zM48.9278,15.1846c2.1235,0 3.8167,0.5309 5.0798,1.5927 1.2631,1.0618 1.895,2.4804 1.895,4.2561 0,0.8421 -0.1602,1.6432 -0.4806,2.403 -0.3112,0.7506 -0.8832,1.6383 -1.7162,2.6634 -0.2288,0.2654 -0.9568,1.034 -2.1833,2.3063 -1.2265,1.2631 -2.956,3.0342 -5.1893,5.3134l9.679,0l0,2.3342l-13.0157,0l0,-2.3342c1.0526,-1.0892 2.4851,-2.549 4.2974,-4.3796 1.8215,-1.8398 2.9655,-3.025 3.4323,-3.5559 0.8879,-0.9977 1.5058,-1.84 1.8536,-2.5265 0.357,-0.6956 0.5354,-1.3777 0.5354,-2.0459 0,-1.0892 -0.384,-1.9769 -1.1529,-2.6634 -0.7597,-0.6865 -1.7531,-1.0299 -2.9797,-1.0299 -0.8695,-0 -1.7893,0.1511 -2.7595,0.4532 -0.9611,0.3021 -1.9908,0.7598 -3.0892,1.373L43.1338,16.5437c1.1167,-0.4485 2.1603,-0.7871 3.1306,-1.016 0.9702,-0.2288 1.8579,-0.3431 2.6634,-0.3431zM24.1593,15.5551l6.2611,0c2.3432,0 4.0913,0.4898 5.2446,1.4692 1.1533,0.9794 1.7296,2.4578 1.7296,4.4349 0,1.2906 -0.3018,2.3615 -0.9059,3.2127 -0.595,0.8512 -1.4645,1.4414 -2.6086,1.771 0.595,0.2014 1.1713,0.6313 1.7296,1.2904 0.5675,0.659 1.1352,1.5654 1.7027,2.7187l2.8148,5.6017l-2.9797,0l-2.6221,-5.2586c-0.6773,-1.373 -1.3364,-2.2836 -1.9771,-2.7321 -0.6316,-0.4485 -1.4968,-0.6728 -2.5952,-0.6728l-3.0205,0l0,8.6636L24.1593,36.0536ZM26.9327,17.8346l0,7.2766l3.4876,0c1.3364,0 2.3432,-0.3066 3.0205,-0.9198 0.6865,-0.6224 1.0294,-1.5331 1.0294,-2.7321 0,-1.1991 -0.3429,-2.1006 -1.0294,-2.7047 -0.6773,-0.6133 -1.6841,-0.9198 -3.0205,-0.9198z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-r1" data-btn="r1" aria-label="R1"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="M28.5078,0 L8.1241,20.3838a27.7366,27.7366 88.4859,0 0,0 39.2255,27.7366 27.7366,88.4859 0,0 39.2255,0L67.7333,39.2255ZM12.4178,29.4287l6.2606,0c2.3432,0 4.0913,0.4898 5.2446,1.4692 1.1533,0.9794 1.7301,2.4573 1.7301,4.4344 0,1.2906 -0.3018,2.3615 -0.9059,3.2127 -0.595,0.8512 -1.4645,1.442 -2.6086,1.7715 0.595,0.2014 1.1713,0.6313 1.7296,1.2904 0.5675,0.659 1.1352,1.5654 1.7027,2.7187L28.3853,49.9272L25.4062,49.9272l-2.6226,-5.2586C22.1063,43.2956 21.4472,42.385 20.8065,41.9365c-0.6316,-0.4485 -1.4963,-0.6728 -2.5947,-0.6728L15.1913,41.2636l0,8.6636L12.4178,49.9272ZM37.1864,29.4287l2.7735,0l0,18.1643l4.5305,0l0,2.3342l-11.8075,0l0,-2.3342l4.531,0l0,-15.6383l-4.9289,0.9886l0,-2.5259zM15.1913,31.7076l0,7.2766l3.4871,0c1.3364,0 2.3432,-0.3066 3.0205,-0.9198 0.6865,-0.6224 1.0299,-1.5331 1.0299,-2.7321 0,-1.1991 -0.3434,-2.1006 -1.0299,-2.7047 -0.6773,-0.6133 -1.6841,-0.9198 -3.0205,-0.9198z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-create" data-btn="create" aria-label="create share"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="M33.8667,0C24.4856,0 16.9333,7.5523 16.9333,16.9333l0,33.8667c0,9.3811 7.5523,16.9333 16.9333,16.9333 9.3811,0 16.9333,-7.5523 16.9333,-16.9333L50.8,16.9333C50.8,7.5523 43.2477,0 33.8667,0ZM36.8696,19.1254c1.0161,0 1.9863,0.0303 2.9115,0.091 0.9251,0.0607 1.5925,0.1218 2.0019,0.1824l0.6372,0.091l0,3.3895l-5.5506,0c-2.6995,0 -4.747,0.3261 -6.1423,0.9782 -1.3952,0.637 -2.0929,1.7062 -2.0929,3.2076 0,0.728 0.1666,1.3721 0.5002,1.9332 0.3488,0.5611 0.8042,1.0316 1.3653,1.4108 0.5763,0.3791 1.2361,0.728 1.9792,1.0464 0.7583,0.3033 1.5468,0.5991 2.3657,0.8873 0.8189,0.2881 1.6377,0.5835 2.4567,0.8868 0.8189,0.3033 1.5999,0.6749 2.343,1.1147 0.7583,0.4246 1.4181,0.9178 1.9792,1.479 0.5763,0.546 1.0311,1.236 1.3648,2.0702 0.3488,0.8189 0.5235,1.7438 0.5235,2.775 0,2.017 -0.4321,3.5946 -1.2966,4.732 -0.8493,1.1374 -2.237,1.9562 -4.1631,2.4567 -1.9109,0.5005 -4.5803,0.7509 -8.0078,0.7509 -1.0616,0 -2.0778,-0.0303 -3.0484,-0.091 -0.9706,-0.0607 -1.6758,-0.1218 -2.1156,-0.1824l-0.6594,-0.091l0,-3.3895l5.8234,0c3.5336,0 5.983,-0.3034 7.3479,-0.91 1.3801,-0.6066 2.0702,-1.6985 2.0702,-3.2758 0,-0.728 -0.1747,-1.3721 -0.5235,-1.9332 -0.3336,-0.5611 -0.7885,-1.0316 -1.3648,-1.4108 -0.5611,-0.3791 -1.2209,-0.7204 -1.9792,-1.0237 -0.7431,-0.3185 -1.5241,-0.6219 -2.343,-0.91 -0.8189,-0.2881 -1.6377,-0.5835 -2.4567,-0.8868 -0.8189,-0.3033 -1.6075,-0.6673 -2.3657,-1.0919 -0.7431,-0.4398 -1.4029,-0.933 -1.9792,-1.479 -0.5611,-0.5611 -1.016,-1.2512 -1.3648,-2.0702 -0.3336,-0.8341 -0.5007,-1.7665 -0.5007,-2.7978 0,-2.8512 1.0389,-4.8835 3.1166,-6.0968 2.0929,-1.2284 5.149,-1.8428 9.1679,-1.8428z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-options" data-btn="options" aria-label="options"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="M33.8667,0C24.4856,0 16.9333,7.5523 16.9333,16.9333L16.9333,50.8C16.9333,60.1811 24.4856,67.7333 33.8667,67.7333C43.2477,67.7333 50.8,60.1811 50.8,50.8L50.8,16.9333C50.8,7.5523 43.2477,0 33.8667,0zM33.8832,20.5254C37.4891,20.5254 40.3718,21.7372 42.5307,24.1603C44.6897,26.5718 45.7688,29.8102 45.7688,33.8755C45.7688,37.9292 44.6897,41.1676 42.5307,43.5906C40.3718,46.0022 37.4891,47.208 33.8832,47.208C30.2659,47.208 27.372,46.0022 25.2016,43.5906C23.0426,41.1791 21.9635,37.9407 21.9635,33.8755C21.9635,29.8102 23.0426,26.5718 25.2016,24.1603C27.372,21.7372 30.2659,20.5254 33.8832,20.5254zM33.8832,23.3505C31.3568,23.3505 29.3475,24.2923 27.8546,26.1757C26.3732,28.059 25.6325,30.6256 25.6325,33.8755C25.6325,37.1138 26.3732,39.6743 27.8546,41.5577C29.3475,43.441 31.3568,44.3828 33.8832,44.3828C36.4096,44.3828 38.4078,43.441 39.8777,41.5577C41.3591,39.6743 42.0998,37.1138 42.0998,33.8755C42.0998,30.6256 41.3591,28.059 39.8777,26.1757C38.4078,24.2923 36.4096,23.3505 33.8832,23.3505z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-l3" data-btn="l3" aria-label="L3"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="M0,0 L-41.939,102.093 67.7333,67.7333C67.7333,30.3253 37.4081,0 0,0ZM33.6093,31.3252c2.1052,0 3.7711,0.4807 4.9976,1.4418 1.2265,0.9519 1.8397,2.2423 1.8397,3.8716 0,1.135 -0.3253,2.0964 -0.9751,2.8835 -0.6499,0.778 -1.5739,1.318 -2.773,1.6201 1.3272,0.2837 2.3613,0.8739 3.1027,1.771 0.7506,0.897 1.126,2.0047 1.126,3.3228 0,2.0228 -0.6959,3.5878 -2.0872,4.6953 -1.3913,1.1075 -3.368,1.6614 -5.9309,1.6614 -0.8604,0 -1.7486,-0.0871 -2.6639,-0.261 -0.9062,-0.1648 -1.8441,-0.4163 -2.8143,-0.755l0,-2.6774c0.7689,0.4485 1.6106,0.7871 2.5259,1.016 0.9153,0.2288 1.8719,0.3431 2.8696,0.3431 1.7391,0 3.0621,-0.3434 3.9682,-1.0299 0.9153,-0.6865 1.3725,-1.6837 1.3725,-2.9926 0,-1.2082 -0.4252,-2.1514 -1.2764,-2.8288 -0.8421,-0.6865 -2.0187,-1.0294 -3.529,-1.0294l-2.3885,0l0,-2.2794l2.4986,0c1.3638,0 2.4075,-0.2697 3.1306,-0.8098 0.7231,-0.5492 1.0847,-1.3365 1.0847,-2.3616 0,-1.0526 -0.3755,-1.858 -1.126,-2.4164 -0.7414,-0.5675 -1.808,-0.8511 -3.1993,-0.8511 -0.7597,0 -1.5742,0.0823 -2.4438,0.247 -0.8695,0.1648 -1.8261,0.4211 -2.8696,0.7689l0,-2.4717c1.0526,-0.2929 2.037,-0.5124 2.9523,-0.6589 0.9245,-0.1464 1.794,-0.2196 2.6086,-0.2196zM12.3832,31.6957l2.7735,0l0,18.1648l9.9813,0l0,2.3337L12.3832,52.1942Z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-r3" data-btn="r3" aria-label="R3"><svg class="glyph" viewBox="0 0 67.73333 67.73334" aria-hidden="true"><path d="M67.7333,0C30.3252,0 0,30.3252 0,67.7333l109.6724,34.3597zM50.2982,31.3252c2.1052,0 3.7711,0.4807 4.9976,1.4418 1.2265,0.9519 1.8402,2.2423 1.8402,3.8716 0,1.135 -0.3253,2.0964 -0.9751,2.8835 -0.6499,0.778 -1.5744,1.318 -2.7735,1.6201 1.3272,0.2837 2.3618,0.8739 3.1032,1.771 0.7506,0.897 1.1255,2.0047 1.1255,3.3228 0,2.0228 -0.6954,3.5878 -2.0867,4.6953 -1.3913,1.1075 -3.3685,1.6614 -5.9314,1.6614 -0.8604,0 -1.7481,-0.0871 -2.6634,-0.261 -0.9062,-0.1648 -1.8441,-0.4163 -2.8143,-0.755l0,-2.6774c0.7689,0.4485 1.6106,0.7871 2.5259,1.016 0.9153,0.2288 1.8719,0.3431 2.8696,0.3431 1.7391,0 3.0616,-0.3434 3.9677,-1.0299 0.9153,-0.6865 1.373,-1.6837 1.373,-2.9926 0,-1.2082 -0.4257,-2.1514 -1.2769,-2.8288 -0.8421,-0.6865 -2.0182,-1.0294 -3.5285,-1.0294l-2.389,0l0,-2.2794l2.4991,0c1.3638,0 2.4069,-0.2697 3.13,-0.8098 0.7231,-0.5492 1.0847,-1.3365 1.0847,-2.3616 0,-1.0526 -0.375,-1.858 -1.1255,-2.4164 -0.7414,-0.5675 -1.808,-0.8511 -3.1993,-0.8511 -0.7597,0 -1.5742,0.0823 -2.4438,0.247 -0.8695,0.1648 -1.8261,0.4211 -2.8696,0.7689l0,-2.4717c1.0526,-0.2929 2.0364,-0.5124 2.9518,-0.6589 0.9245,-0.1464 1.794,-0.2196 2.6086,-0.2196zM25.2005,31.6957L31.4611,31.6957c2.3432,0 4.0913,0.4898 5.2446,1.4692 1.1533,0.9794 1.7301,2.4578 1.7301,4.4349 0,1.2906 -0.3018,2.3615 -0.9059,3.2127 -0.595,0.8512 -1.4645,1.4414 -2.6086,1.771 0.595,0.2014 1.1713,0.6319 1.7296,1.2909 0.5675,0.659 1.1352,1.5649 1.7027,2.7182l2.8143,5.6017l-2.9791,0l-2.6226,-5.2581c-0.6773,-1.373 -1.3364,-2.2841 -1.9771,-2.7326 -0.6316,-0.4485 -1.4963,-0.6723 -2.5947,-0.6723l-3.0205,0l0,8.663L25.2005,52.1942ZM27.974,33.9752l0,7.2766l3.4871,0c1.3364,0 2.3432,-0.3066 3.0205,-0.9198 0.6865,-0.6224 1.0299,-1.5331 1.0299,-2.7321 0,-1.1991 -0.3434,-2.1006 -1.0299,-2.7047 -0.6773,-0.6133 -1.6841,-0.9198 -3.0205,-0.9198z" fill-rule="evenodd"/></svg></button>
+<button class="ctl" id="btn-ps" data-btn="ps" aria-label="PS button"><svg class="glyph" viewBox="0 0 135.46666 135.46667" aria-hidden="true"><path d="M67.733,0A67.733,67.733 0,0 0,0 67.733,67.733 67.733,46.804 0,0 67.733,135.467 67.733,67.733 0,0 0,135.467 67.733,67.733 67.733,133.241 0,0 67.733,0ZM67.733,19.592 L121.224,67.733L105.177,67.733L105.177,110.526L78.431,110.526L78.431,78.431L57.035,78.431L57.035,110.526L30.29,110.526L30.29,67.733L14.243,67.733Z" fill-rule="evenodd"/></svg></button>
+</div>
 <script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/room@2.5.2/dist/skyway_room-2.5.2.js"></script>
 <script>
-const $=s=>document.querySelector(s), status=t=>$("#status").textContent=t;
-let dataStream=null;
-const send=ev=>{try{dataStream&&dataStream.write(JSON.stringify({events:[ev]}))}catch(e){}};
-const neutral=()=>{send({type:"neutral"});send({type:"left_stick",x:0,y:0});send({type:"right_stick",x:0,y:0})};
-addEventListener("blur",neutral);document.addEventListener("visibilitychange",()=>document.hidden&&neutral());
-addEventListener("pagehide",neutral);
-// buttons: [name,label,css]
-const BTNS=[["l2","L2","top:8px;left:8px"],["l1","L1","top:70px;left:14px"],
-["create","Create","top:8px;left:76px"],["options","Opt","top:8px;right:76px"],
-["r1","R1","top:70px;right:14px"],["r2","R2","top:8px;right:8px"],
-["up","▲","bottom:205px;left:64px"],["down","▼","bottom:95px;left:64px"],
-["left","◀","bottom:150px;left:9px"],["right","▶","bottom:150px;left:119px"],
-["triangle","△","bottom:205px;right:64px"],["cross","✕","bottom:95px;right:64px"],
-["square","□","bottom:150px;right:119px"],["circle","○","bottom:150px;right:9px"],
-["ps","PS","bottom:8px;left:calc(50% - 80px)"],["touchpad","TP","bottom:8px;right:calc(50% - 80px)"],
-["l3","L3","bottom:185px;left:150px"],["r3","R3","bottom:185px;right:150px"]];
-for(const[name,label,css]of BTNS){const b=document.createElement("button");
- b.className="ctl"+(label.length>2?" small":"");b.textContent=label;b.style.cssText=css;document.body.append(b);
- const dn=e=>{e.preventDefault();b.classList.add("on");send({type:"button",name,state:"down",ts:Date.now()})};
- const up=e=>{e.preventDefault();b.classList.remove("on");send({type:"button",name,state:"up",ts:Date.now()})};
- b.addEventListener("pointerdown",dn);b.addEventListener("pointerup",up);
- b.addEventListener("pointercancel",up);b.addEventListener("pointerleave",e=>b.classList.contains("on")&&up(e));}
-// sticks
-for(const[id,type]of[["#ls","left_stick"],["#rs","right_stick"]]){const el=$(id),knob=el.firstElementChild;let pid=null;
- const move=e=>{const r=el.getBoundingClientRect();let x=(e.clientX-r.left)/r.width*2-1,y=(e.clientY-r.top)/r.height*2-1;
-  const m=Math.hypot(x,y);if(m>1){x/=m;y/=m}if(Math.hypot(x,y)<.15){x=0;y=0}
-  knob.style.transform=`translate(${x*35}px,${y*35}px)`;
-  send({type,x:Math.round(x*1000)/1000,y:Math.round(y*1000)/1000})};
- el.addEventListener("pointerdown",e=>{pid=e.pointerId;el.setPointerCapture(pid);move(e)});
- el.addEventListener("pointermove",e=>e.pointerId===pid&&move(e));
- const end=e=>{if(e.pointerId!==pid)return;pid=null;knob.style.transform="";send({type,x:0,y:0})};
- el.addEventListener("pointerup",end);el.addEventListener("pointercancel",end);}
-// keyboard + physical gamepad
+let _seq=0,_ws=null;const _session=Math.random().toString(36).slice(2,10);
+function send(ev){ev.seq=++_seq;ev.session=_session;ev.ts=ev.ts||Date.now();
+const body=JSON.stringify(ev);
+if(_ws&&_ws.readyState===1){try{_ws.send(body);return;}catch(_){}}
+fetch("/relay/input",{method:"POST",headers:{"Content-Type":"application/json"},
+body:body,keepalive:true}).catch(()=>{});}
+const _resets=[];
+function resetAllInput(){for(const f of _resets)try{f();}catch(_){}
+  send({type:"left_stick",x:0,y:0});send({type:"right_stick",x:0,y:0});
+  send({type:"touch",x:0.5,y:0.5,state:"up"});}
+setInterval(()=>{/* heartbeat only over a live WS: fetch-fallback
+     heartbeats would keep a dead session "alive" and spam POSTs */
+  if(document.visibilityState==="visible"&&_ws&&_ws.readyState===1)
+    send({type:"heartbeat",vseq:window.__vseq||0});},50);
+window.addEventListener("blur",resetAllInput);
+window.addEventListener("pagehide",resetAllInput);
+document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState!=="visible")resetAllInput();});
+document.addEventListener("gesturestart",e=>e.preventDefault()); /* iOS pinch */
+document.addEventListener("dblclick",e=>e.preventDefault());
+/* Ghost guard: only the primary button (touch / left mouse / pen tip)
+   may press a control; right/middle mouse must never reach the pad. */
+function primaryDown(e){return e.button===0;}
+/* PURE-HELPERS-BEGIN (extracted by test/viewer_page.test.mjs) */
+function clamp01(v){return v<0?0:v>1?1:v;}
+function faceButtonFor(x,y){ /* x,y in -1..1 from center, y down */
+  if(x*x+y*y<0.0324)return null; /* center deadzone r<0.18 */
+  if(Math.abs(x)>Math.abs(y))return x>0?"circle":"square";
+  return y>0?"cross":"triangle";
+}
+function dpadDirsFor(x,y,current){
+  if(current.length&&x*x+y*y<0.09)return current; /* deadzoneRadius 0.3 while held */
+  if(x*x+y*y<0.04)return []; /* fresh touch in the center hole: no ghost direction */
+  const sec=Math.PI/4;
+  let a=Math.atan2(x,y)+Math.PI+sec/2; if(a>=Math.PI*2)a-=Math.PI*2;
+  const table=[["up"],["up","left"],["left"],["left","down"],
+               ["down"],["down","right"],["right"],["right","up"],["up"]];
+  return table[Math.min(8,Math.floor(a/sec))];
+}
+function stickVector(dx,dy,radius){ /* -> [sx,sy,hx,hy] box-normalized + handle */
+  const len=Math.hypot(dx,dy);
+  if(!len||!(radius>0))return [0,0,0,0];
+  let strength=len>radius?1:len/radius;
+  strength=strength<0.15?0:(strength-0.15)/0.85; /* deadzone 0.15 */
+  const nx=dx/len,ny=dy/len,m=Math.max(Math.abs(nx),Math.abs(ny));
+  return [Math.max(-1,Math.min(1,nx/m*strength)),
+          Math.max(-1,Math.min(1,ny/m*strength)),nx*strength,ny*strength];
+}
+/* Audio timeline plan. state={nextTime,lastTsUs}; sender ts keeps
+   audio in sync across dropped blocks (silence preserved, capped)
+   and duplicates/reordering are dropped. Queue target 150ms
+   (covers 100ms ingest batching), hard resync past 350ms ahead. */
+function audioPlan(state,tsUs,frames,now){
+  const dur=frames/48000;
+  let next=state.nextTime,resync=null,lastTsUs=state.lastTsUs;
+  if(tsUs>0){
+    if(lastTsUs!==null&&tsUs<=lastTsUs)
+      return {drop:true,startAt:next,nextTime:next,lastTsUs:lastTsUs,resync:null};
+    if(lastTsUs!==null){
+      const gap=(tsUs-lastTsUs)/1e6-dur; /* missing audio between blocks */
+      if(gap>0.04)next+=Math.min(gap,1);
+    }
+    lastTsUs=tsUs;
+  }
+  if(next-now>0.65){resync="ahead";next=now+0.30;}
+  else if(next<now+0.03){resync=state.lastTsUs===null?null:"behind";next=now+0.30;}
+  return {drop:false,startAt:next,nextTime:next+dur,lastTsUs:lastTsUs,resync:resync};
+}
+/* Latency EMA + slowly-decaying minimum: jitter=ema-min stays
+   meaningful even if the PS5 clock is skewed vs the browser. */
+function latSample(state,lat){
+  if(!(lat>-1000&&lat<10000))return state;
+  state.ema=state.ema===null?lat:state.ema*0.95+lat*0.05;
+  state.min=state.min===null?lat:Math.min(lat,state.min+0.02);
+  state.n++;return state;
+}
+/* PURE-HELPERS-END */
+function haptic(){try{if(navigator.vibrate)navigator.vibrate(10);}catch(_){}}
+/* Audio: IMA-ADPCM stereo 48000Hz, 968B/20ms blocks (legacy
+   4808B/100ms also accepted: frames=bytes-8). 8B state header +
+   1B/frame (hi nibble L, lo nibble R). Playback starts on first
+   user tap. Jitter target 150ms, >350ms queued drops and resyncs
+   to live; sender timestamps preserve sync across dropped blocks
+   (see audioPlan). ADPCM-DECODE-BEGIN */
+const ADPCM_STEP=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const ADPCM_IDX=[-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+function adpcmDecodeBlock(bytes){ /* block -> [Float32Array L, R] */
+  const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const pred=[dv.getInt16(0,true),dv.getInt16(4,true)];
+  const index=[Math.min(88,bytes[2]),Math.min(88,bytes[6])];
+  const frames=bytes.length-8; const out=[new Float32Array(frames),new Float32Array(frames)];
+  for(let i=0;i<frames;i++){
+    const b=bytes[8+i],codes=[b>>4,b&15];
+    for(let ch=0;ch<2;ch++){
+      const step=ADPCM_STEP[index[ch]],code=codes[ch];
+      let quant=step>>3;
+      if(code&4)quant+=step;
+      if(code&2)quant+=step>>1;
+      if(code&1)quant+=step>>2;
+      pred[ch]+=(code&8)?-quant:quant;
+      pred[ch]=Math.max(-32768,Math.min(32767,pred[ch]));
+      index[ch]=Math.max(0,Math.min(88,index[ch]+ADPCM_IDX[code]));
+      out[ch][i]=pred[ch]/32768;
+    }
+  }
+  return out;
+}
+/* ADPCM-DECODE-END */
+let audioState="待機",audioCtx=null,audioGain=null,audioStarted=false;
+let audioMuted=false,audioNextTime=0,audioResyncs=0,audioDrops=0;
+const audioTimeline={nextTime:0,lastTsUs:null};
+const audioSources=new Set();
+function stopScheduledAudio(){
+  for(const src of audioSources){try{src.stop();}catch(_){}}
+  audioSources.clear();
+}
+function scheduleAudio(block,tsUs){ const frames=block.length-8; if(frames<=0)return;
+  const now=audioCtx.currentTime;
+  audioTimeline.nextTime=audioNextTime;
+  const plan=audioPlan(audioTimeline,tsUs||0,frames,now);
+  if(plan.drop){audioDrops++;return;}
+  audioTimeline.lastTsUs=plan.lastTsUs;
+  if(plan.resync==="ahead"){stopScheduledAudio();audioResyncs++;}
+  else if(plan.resync==="behind")audioResyncs++;
+  const chans=adpcmDecodeBlock(block);
+  const buf=audioCtx.createBuffer(2,frames,48000);
+  buf.getChannelData(0).set(chans[0]);
+  buf.getChannelData(1).set(chans[1]);
+  const src=audioCtx.createBufferSource();
+  src.buffer=buf; src.connect(audioGain);
+  src.onended=()=>audioSources.delete(src);
+  audioSources.add(src);
+  src.start(plan.startAt);
+  audioNextTime=plan.nextTime;
+  audioState=audioMuted?"ミュート":"再生中";
+}
+
+window.__resetAudioTimeline=function(){stopScheduledAudio();
+  audioNextTime=0;audioTimeline.nextTime=0;audioTimeline.lastTsUs=null;};
+function audioBufferMs(){
+  if(!audioCtx||!audioStarted)return null;
+  const out=audioCtx.outputLatency||audioCtx.baseLatency||0;
+  return Math.max(0,Math.round((audioNextTime-audioCtx.currentTime+out)*1000));
+}
+function startAudio(){
+  const v=document.getElementById("screen-h264"),a=document.getElementById("remote-audio");
+  if(v)v.play().catch(()=>{});
+  if(a){a.muted=audioMuted;a.play().catch(()=>{});}
+  audioStarted=true;audioState=audioMuted?"ミュート":"再生中";
+}
+/* click (not pointerdown): keyboard-operable, no double-toggle */
+document.getElementById("btn-mute").addEventListener("click",e=>{
+  e.stopPropagation();
+  audioMuted=!audioMuted;
+  e.currentTarget.textContent=audioMuted?"音声 OFF":"音声 ON";
+  e.currentTarget.setAttribute("aria-pressed",audioMuted?"true":"false");
+  const a=document.getElementById("remote-audio");if(a)a.muted=audioMuted;
+  audioState=audioMuted?"ミュート":(audioStarted?"再生中":"待機");
+  if(!audioMuted)startAudio();
+});
+document.addEventListener("visibilitychange",()=>{
+  if(!audioCtx)return;
+  if(document.visibilityState!=="visible")audioCtx.suspend().catch(()=>{});
+  else if(audioStarted)audioCtx.resume().catch(()=>{});
+});
+/* Fullscreen + landscape: browsers require a user gesture; orientation.lock
+   support varies (iOS Safari limited). Best-effort, never absolute lock. */
+let fsWanted=false,wakeLock=null;
+async function acquireWakeLock(){
+  try{if(navigator.wakeLock&&!wakeLock){
+    wakeLock=await navigator.wakeLock.request("screen");
+    wakeLock.addEventListener("release",()=>{wakeLock=null;});
+  }}catch(_){}
+}
+async function enterFullscreenLandscape(){
+  fsWanted=true;
+  const el=document.documentElement;
+  try{
+    if(!document.fullscreenElement){
+      if(el.requestFullscreen){
+        try{await el.requestFullscreen({navigationUI:"hide"});}
+        catch(_){await el.requestFullscreen();}
+      }else if(el.webkitRequestFullscreen)el.webkitRequestFullscreen();
+    }
+  }catch(_){}
+  try{if(screen.orientation&&screen.orientation.lock)
+    await screen.orientation.lock("landscape");}catch(_){}
+  acquireWakeLock();
+}
+document.addEventListener("fullscreenchange",()=>{
+  const fs=!!document.fullscreenElement;
+  document.body.classList.toggle("fs",fs);
+  if(!fs){ /* user exited: respect it, do not fight to re-enter */
+    fsWanted=false;
+    try{if(screen.orientation&&screen.orientation.unlock)
+      screen.orientation.unlock();}catch(_){}
+  }
+});
+function firstTap(e){
+  const t=e.target&&e.target.closest?e.target.closest("#btn-mute,#btn-ps"):null;
+  if(t)return; /* muting / PS must not also trigger fullscreen+resize */
+  document.removeEventListener("pointerdown",firstTap,true);
+  enterFullscreenLandscape();
+  startAudio(); /* first tap also unlocks audio */
+}
+document.addEventListener("pointerdown",firstTap,true);
+document.getElementById("btn-fullscreen").addEventListener("click",e=>{
+  e.stopPropagation();enterFullscreenLandscape();startAudio();});
+document.addEventListener("visibilitychange",()=>{
+  /* No re-entering fullscreen here: it needs a user gesture and
+     would override a deliberate exit. Just restore the wake lock. */
+  if(document.visibilityState==="visible"&&fsWanted)acquireWakeLock();});
+/* Buttons: same event names/payloads as before (+l3/r3) */
+for(const el of document.querySelectorAll("[data-btn]")){
+  el.tabIndex=-1; /* tapped button must not keep Space/Enter focus */
+  if(el.parentElement&&el.parentElement.id==="face-buttons")continue;
+  const name=el.dataset.btn;
+  let activeId=null; /* one owning pointer per button */
+  const down=e=>{e.preventDefault();e.stopPropagation();
+    if(!primaryDown(e)||activeId!==null)return;
+    activeId=e.pointerId;
+    try{el.setPointerCapture(e.pointerId);}catch(_){}
+    el.classList.add("pressed");haptic();
+    send({type:"button",name:name,state:"down",ts:Date.now()});};
+  const up=e=>{e.preventDefault();e.stopPropagation();
+    if(activeId===null||e.pointerId!==activeId)return;
+    activeId=null;
+    el.classList.remove("pressed");
+    send({type:"button",name:name,state:"up",ts:Date.now()});};
+  el.addEventListener("pointerdown",down);
+  el.addEventListener("pointerup",up);
+  el.addEventListener("pointercancel",up);
+  el.addEventListener("lostpointercapture",up);
+  el.addEventListener("contextmenu",e=>e.preventDefault());
+  _resets.push(()=>{if(activeId!==null){activeId=null;
+    el.classList.remove("pressed");
+    send({type:"button",name:name,state:"up"});}});
+}
+/* Face buttons: sector hit-test on the container (the four padded
+   halves overlap; DOM order used to win taps near the center) with
+   thumb-slide transfer between buttons. */
+(function(){
+  const el=document.getElementById("face-buttons");
+  const glyphs={};
+  for(const b of el.querySelectorAll("[data-btn]"))glyphs[b.dataset.btn]=b;
+  let activeId=null,current=null;
+  function setBtn(name){
+    if(name===current)return;
+    if(current){glyphs[current].classList.remove("pressed");
+      send({type:"button",name:current,state:"up",ts:Date.now()});}
+    current=name;
+    if(current){glyphs[current].classList.add("pressed");haptic();
+      send({type:"button",name:current,state:"down",ts:Date.now()});}
+  }
+  function btnFor(e){
+    const r=el.getBoundingClientRect();
+    return faceButtonFor(2*((e.clientX-r.left)/r.width-0.5),
+                         2*((e.clientY-r.top)/r.height-0.5));
+  }
+  el.addEventListener("pointerdown",e=>{e.preventDefault();e.stopPropagation();
+    if(!primaryDown(e)||activeId!==null)return;
+    activeId=e.pointerId;
+    try{el.setPointerCapture(e.pointerId);}catch(_){}
+    setBtn(btnFor(e));});
+  el.addEventListener("pointermove",e=>{
+    if(activeId===e.pointerId)setBtn(btnFor(e));});
+  const end=e=>{if(activeId!==e.pointerId)return;activeId=null;setBtn(null);};
+  el.addEventListener("pointerup",end);
+  el.addEventListener("pointercancel",end);
+  el.addEventListener("lostpointercapture",end);
+  el.addEventListener("contextmenu",e=>e.preventDefault());
+  _resets.push(()=>{activeId=null;setBtn(null);});
+})();
+/* DPad: 8-direction angle, deadzone 0.3 while held,
+   diagonal lights both arms; emits up/down/left/right button diffs. */
+(function(){
+  const el=document.getElementById("dpad");
+  const arms={up:el.querySelector(".arm-up"),down:el.querySelector(".arm-down"),
+    left:el.querySelector(".arm-left"),right:el.querySelector(".arm-right")};
+  let active=null,current=[];
+  function setDirs(dirs){
+    for(const d of current)if(!dirs.includes(d))
+      send({type:"button",name:d,state:"up",ts:Date.now()});
+    for(const d of dirs)if(!current.includes(d)){
+      haptic();send({type:"button",name:d,state:"down",ts:Date.now()});}
+    current=dirs;
+    for(const k in arms)arms[k].classList.toggle("on",dirs.includes(k));
+  }
+  function dirsFor(e){
+    const r=el.getBoundingClientRect();
+    return dpadDirsFor(2*((e.clientX-r.left)/r.width-0.5),
+                       2*((e.clientY-r.top)/r.height-0.5),current);
+  }
+  el.addEventListener("pointerdown",e=>{e.preventDefault();e.stopPropagation();
+    if(!primaryDown(e)||active!==null)return;
+    active=e.pointerId;try{el.setPointerCapture(e.pointerId);}catch(_){}
+    setDirs(dirsFor(e));});
+  el.addEventListener("pointermove",e=>{if(active===e.pointerId)setDirs(dirsFor(e));});
+  const end=e=>{if(active!==e.pointerId)return;active=null;setDirs([]);};
+  el.addEventListener("pointerup",end);
+  el.addEventListener("pointercancel",end);
+  el.addEventListener("lostpointercapture",end);
+  el.addEventListener("contextmenu",e=>e.preventDefault());
+  _resets.push(()=>{active=null;setDirs([]);});
+})();
+/* Floating sticks: center = touch point, travel
+   radius 48dp, box-normalized state, invisible until touched. */
+for(const el of document.querySelectorAll("[data-stick]")){
+  const type=el.dataset.stick,base=el.querySelector(".stickbase"),
+        handle=el.querySelector(".stickhandle");
+  let active=null,cx=0,cy=0,last=0;
+  const dp=()=>document.getElementById("stage").getBoundingClientRect().height/400;
+  let lastX=null,lastY=null;
+  function emit(x,y,force){const now=Date.now();
+    if(!force&&x===lastX&&y===lastY)return; lastX=x;lastY=y;
+    last=now; /* immediate: no stick throttle */
+    send({type:type,x:Math.round(x*1000)/1000,y:Math.round(y*1000)/1000,ts:now});}
+  function place(){
+    const b=160*dp(),h=64*dp();
+    base.style.display=handle.style.display="block";
+    base.style.left=(cx-b/2)+"px";base.style.top=(cy-b/2)+"px";
+    handle.style.left=(cx-h/2)+"px";handle.style.top=(cy-h/2)+"px";
+  }
+  function move(e){
+    const r=el.getBoundingClientRect();
+    const px=e.clientX-r.left,py=e.clientY-r.top;
+    const radius=48*dp();
+    const v=stickVector(px-cx,py-cy,radius);
+    const h=64*dp();
+    handle.style.left=(cx+v[2]*radius-h/2)+"px";
+    handle.style.top=(cy+v[3]*radius-h/2)+"px";
+    emit(v[0],v[1],false);
+  }
+  el.addEventListener("pointerdown",e=>{e.preventDefault();e.stopPropagation();
+    if(!primaryDown(e)||active!==null)return; /* 2nd finger must not recenter */
+    active=e.pointerId;try{el.setPointerCapture(e.pointerId);}catch(_){}
+    const r=el.getBoundingClientRect();cx=e.clientX-r.left;cy=e.clientY-r.top;
+    place();move(e);});
+  el.addEventListener("pointermove",e=>{if(active===e.pointerId)move(e);});
+  el.addEventListener("pointerrawupdate",e=>{if(active===e.pointerId)move(e);});
+  const end=e=>{if(active!==e.pointerId)return;active=null;
+    base.style.display=handle.style.display="none";emit(0,0,true);};
+  el.addEventListener("pointerup",end);
+  el.addEventListener("pointercancel",end);
+  el.addEventListener("lostpointercapture",end);
+  el.addEventListener("contextmenu",e=>e.preventDefault());
+  _resets.push(()=>{active=null;
+    base.style.display=handle.style.display="none";emit(0,0,true);});
+}
+/* Touchpad: normalized coords within pad (1920x942 area); bare stage touch
+   keeps previous stage-normalized payload. */
+const tp=document.getElementById("touchpad");
+let tpActiveId=null; /* one owning pointer; coords clamped to the pad */
+function touchEv(e,state){
+  const r=tp.getBoundingClientRect();
+  send({type:"touch",x:clamp01((e.clientX-r.left)/r.width),
+        y:clamp01((e.clientY-r.top)/r.height),state:state,ts:Date.now()});
+}
+tp.addEventListener("pointerdown",e=>{e.preventDefault();e.stopPropagation();
+  if(!primaryDown(e)||tpActiveId!==null)return;
+  tpActiveId=e.pointerId;
+  try{tp.setPointerCapture(e.pointerId);}catch(_){}
+  tp.classList.add("pressed");touchEv(e,"down");});
+tp.addEventListener("pointermove",e=>{
+  if(tpActiveId===e.pointerId)touchEv(e,"move");});
+const tpUp=e=>{e.preventDefault();e.stopPropagation();
+  if(tpActiveId!==e.pointerId)return;
+  tpActiveId=null;tp.classList.remove("pressed");touchEv(e,"up");};
+tp.addEventListener("pointerup",tpUp);
+tp.addEventListener("pointercancel",tpUp);
+tp.addEventListener("lostpointercapture",tpUp);
+_resets.push(()=>{if(tpActiveId!==null){tpActiveId=null;
+  tp.classList.remove("pressed");
+  send({type:"touch",x:0.5,y:0.5,state:"up"});}});
+/* Bare stage touches intentionally emit nothing: any tap (fullscreen,
+   mute) used to press the virtual touchpad = ghost input. */
+document.addEventListener("contextmenu",e=>e.preventDefault());
+
+/* ===== SkyWay SFU subscribe + input WS (2026-12-25) =====
+   SFU rooms prohibit DataStream publish (sfuPublicationNotSupportDataStream):
+   the old viewer published data BEFORE subscribing, threw, and never
+   subscribed video -> black screen. Now: subscribe first, publish nothing,
+   input goes over a plain WS to the bridge server. */
+const statusEl=document.getElementById("status");
+const videoEl=document.getElementById("screen-h264");
+const audioEl=document.getElementById("remote-audio");
+let skyState="接続中…",framesSeen=0;
+function setStatus(){statusEl.textContent=skyState+
+  (videoEl.videoWidth?` ${videoEl.videoWidth}x${videoEl.videoHeight}`:"");}
+setInterval(()=>{ /* fps from playback quality; stall detector */
+  const q=videoEl.getVideoPlaybackQuality&&videoEl.getVideoPlaybackQuality();
+  if(q){const f=q.totalVideoFrames-framesSeen;framesSeen=q.totalVideoFrames;
+    if(skyState.startsWith("映像受信中"))skyState=`映像受信中 ${f}fps`;}
+  setStatus();},1000);
+function connectInput(){
+  const proto=location.protocol==="https:"?"wss:":"ws:";
+  const ws=new WebSocket(`${proto}//${location.host}/relay/input/ws`);
+  _ws=ws;
+  ws.onclose=()=>{if(_ws===ws)_ws=null;setTimeout(connectInput,1000);};
+  ws.onerror=()=>{try{ws.close();}catch(_){}};
+}
+connectInput();
+/* keyboard + physical gamepad (same mapping as before) */
 const KEY={ArrowUp:"up",ArrowDown:"down",ArrowLeft:"left",ArrowRight:"right",Enter:"cross",
  Escape:"circle",KeyQ:"l1",KeyE:"r1",Digit1:"l2",Digit3:"r2",KeyW:"triangle",KeyA:"square",KeyS:"cross",KeyD:"circle"};
-addEventListener("keydown",e=>{if(e.repeat||!KEY[e.code])return;send({type:"button",name:KEY[e.code],state:"down",ts:Date.now()})});
-addEventListener("keyup",e=>{if(KEY[e.code])send({type:"button",name:KEY[e.code],state:"up",ts:Date.now()})});
+addEventListener("keydown",e=>{if(e.repeat||!KEY[e.code])return;send({type:"button",name:KEY[e.code],state:"down"})});
+addEventListener("keyup",e=>{if(KEY[e.code])send({type:"button",name:KEY[e.code],state:"up"})});
 const GP=["cross","circle","square","triangle","l1","r1","l2","r2","create","options","l3","r3","up","down","left","right","ps"];
 let gpPrev=[],gpAxes=[0,0,0,0];
-setInterval(()=>{const g=navigator.getGamepads?.()[0];if(!g)return;
- g.buttons.forEach((b,i)=>{const p=!!b.pressed;if(p!==gpPrev[i]&&GP[i])send({type:"button",name:GP[i],state:p?"down":"up",ts:Date.now()});gpPrev[i]=p});
+setInterval(()=>{const g=navigator.getGamepads&&navigator.getGamepads()[0];if(!g)return;
+ g.buttons.forEach((b,i)=>{const p=!!b.pressed;
+   if(p!==gpPrev[i]&&GP[i])send({type:"button",name:GP[i],state:p?"down":"up"});gpPrev[i]=p;});
  const ax=g.axes.slice(0,4).map(v=>Math.abs(v)<.15?0:Math.round(v*1000)/1000);
- if(ax.some((v,i)=>Math.abs(v-gpAxes[i])>.02)){send({type:"left_stick",x:ax[0],y:ax[1]});
-  send({type:"right_stick",x:ax[2],y:ax[3]});gpAxes=ax}},16);
-$("#fs").onclick=async()=>{try{await document.documentElement.requestFullscreen();
- await screen.orientation?.lock?.("landscape")}catch(e){} $("#fs").style.display="none"};
-document.body.addEventListener("pointerdown",()=>{$("#video").play().catch(()=>{});$("#audio").play().catch(()=>{})},{once:true});
-
-(async()=>{try{
- const r=await fetch("/skyway/token?role=viewer");const t=await r.json();
- if(!t.ok)throw new Error(t.error||"token failed");
- const {SkyWayContext,SkyWayRoom,SkyWayStreamFactory}=skyway_room;
- const context=await SkyWayContext.Create(t.token);
- const room=await SkyWayRoom.FindOrCreate(context,{type:"sfu",name:t.room});
- const me=await room.join({name:t.member});
- dataStream=await SkyWayStreamFactory.createDataStream({ordered:false,maxRetransmits:0});
- await me.publish(dataStream);
- status(`SkyWay接続 ${t.room} — PS5映像待ち`);
- setInterval(()=>send({type:"heartbeat",ts:Date.now()}),1000);
- const subscribe=async pub=>{
-  if(pub.publisher.id===me.id)return;
-  const {stream}=await me.subscribe(pub.id);
-  if(pub.contentType==="video"){stream.attach($("#video"));status(`映像受信中 ${t.room}`)}
-  else if(pub.contentType==="audio")stream.attach($("#audio"));
-  else if(pub.contentType==="data")stream.onData.add(d=>console.log("remote data",d));
- };
- for(const pub of room.publications)subscribe(pub).catch(e=>console.warn(e));
- room.onStreamPublished.add(e=>subscribe(e.publication).catch(err=>console.warn(err)));
- room.onStreamUnpublished.add(()=>status("PS5映像が切れました — 再接続待ち"));
-}catch(e){status("エラー: "+e.message);console.error(e)}})();
+ if(ax.some((v,i)=>Math.abs(v-gpAxes[i])>.02)){
+   send({type:"left_stick",x:ax[0],y:ax[1]});
+   send({type:"right_stick",x:ax[2],y:ax[3]});gpAxes=ax;}},16);
+(async()=>{
+  for(let attempt=1;;attempt++){
+    try{
+      skyState="SkyWay接続中…";setStatus();
+      const r=await fetch("/skyway/token?role=viewer");const t=await r.json();
+      if(!t.ok)throw new Error(t.error||"token failed");
+      const {SkyWayContext,SkyWayRoom}=skyway_room;
+      const context=await SkyWayContext.Create(t.token);
+      const room=await SkyWayRoom.FindOrCreate(context,{type:"sfu",name:t.room});
+      const me=await room.join({name:t.member});
+      skyState=`SkyWay接続 ${t.room} — PS5映像待ち`;setStatus();
+      const subscribed=new Set();
+      const subscribe=async pub=>{
+        if(pub.publisher.id===me.id||subscribed.has(pub.id))return;
+        subscribed.add(pub.id);
+        try{
+          const {stream}=await me.subscribe(pub.id);
+          if(pub.contentType==="video"){
+            stream.attach(videoEl);
+            videoEl.play().catch(()=>{});
+            skyState="映像受信中";setStatus();
+            send({type:"request_keyframe"});
+          }else if(pub.contentType==="audio"){
+            stream.attach(audioEl);audioEl.play().catch(()=>{});
+          }
+        }catch(e){subscribed.delete(pub.id);console.warn("subscribe",e);}
+      };
+      for(const pub of room.publications)subscribe(pub);
+      room.onStreamPublished.add(e=>subscribe(e.publication));
+      room.onStreamUnpublished.add(e=>{
+        subscribed.delete(e.publication.id);
+        if(e.publication.contentType==="video"){
+          skyState="PS5映像が切れました — 再接続待ち";setStatus();}
+      });
+      return; /* joined; publications handled by events above */
+    }catch(e){
+      skyState="エラー: "+e.message+" — 再試行中";setStatus();
+      console.error(e);
+      await new Promise(res=>setTimeout(res,Math.min(10000,1000*attempt)));
+    }
+  }
+})();
 </script></body></html>
