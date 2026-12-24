@@ -140,6 +140,12 @@ export class SkyWayBridge {
     this.senderMode = null; // "ws" | "batch"
     this.pendingEvents = []; // input piggyback for batch mode
     this.joinError = null;
+    this.joinStage = null;
+    this.joinAttempts = 0;
+    this.nextJoinAt = 0; // backoff gate: video AUs must not storm join
+    this.audioPublished = false;
+    this.audioError = null;
+    this.dataPublished = false;
   }
 
   health() {
@@ -149,6 +155,11 @@ export class SkyWayBridge {
         ? "live" : "idle",
       skyway_joined: !!this.skyway,
       join_error: this.joinError,
+      join_stage: this.joinStage,
+      join_attempts: this.joinAttempts,
+      audio_published: this.audioPublished,
+      audio_error: this.audioError,
+      data_published: this.dataPublished,
       sender_mode: this.senderMode,
       input_owner: this.owner,
       ...this.stats,
@@ -216,8 +227,7 @@ export class SkyWayBridge {
       this.videoTsBase = null;
       this.log("[bridge] PS5 sender connected");
       this.deliver([{ type: "owner", owner: this.owner }]);
-      this.ensureSkyWay().catch((e) =>
-        this.log("[bridge] SkyWay join failed: " + e.message));
+      this.ensureSkyWay(true).catch(() => {});
       this.requestKeyframe(true);
       conn.onmessage = (op, msg) => { if (op === 2) this.onRecord(msg); };
       conn.onclose = () => {
@@ -234,13 +244,35 @@ export class SkyWayBridge {
     }, 500).unref();
   }
 
-  async ensureSkyWay() {
+  // Detailed SkyWay error: SDK errors nest name/info/error chains; the
+  // top message alone ("internal") is useless for diagnosis.
+  static errDetail(e) {
+    const parts = [];
+    let cur = e, depth = 0;
+    while (cur && depth++ < 4) {
+      const name = cur.name && cur.name !== "Error" ? cur.name : null;
+      const detail = cur.info?.detail || cur.detail || null;
+      const msg = cur.message && cur.message !== name ? cur.message : null;
+      const seg = [name, detail, msg].filter(Boolean).join(": ");
+      if (seg && !parts.includes(seg)) parts.push(seg);
+      cur = cur.error || cur.cause;
+    }
+    return (parts.join(" <- ") || String(e)).slice(0, 400);
+  }
+
+  async ensureSkyWay(force = false) {
     if (this.skyway) return this.skyway;
     if (this.joining) return this.joining;
+    if (!force && Date.now() < this.nextJoinAt)
+      throw new Error("join backoff until " + new Date(this.nextJoinAt).toISOString());
+    this.joinAttempts++;
+    const stage = (name) => { this.joinStage = name; };
+    let context = null, me = null;
     this.joining = (async () => {
       const t = this.issueToken("ps5");
       if (!t) throw new Error("SkyWay not configured");
       // Polyfill must be installed before SkyWay SDK module loads.
+      stage("polyfill");
       const { installPolyfill } = await import("werift/polyfill");
       const { useOPUS, useH264, MediaStreamTrack, H264Packetizer,
         RtpPacket, RtpHeader, PictureLossIndication, FullIntraRequest } =
@@ -260,11 +292,14 @@ export class SkyWayBridge {
       const { SkyWayContext, SkyWayRoom, SkyWayStreamFactory,
         LocalVideoStream, LocalAudioStream } =
         await import("@skyway-sdk/room");
-      const context = await SkyWayContext.Create(t.token,
+      stage("context");
+      context = await SkyWayContext.Create(t.token,
         { log: { level: "disable" } });
+      stage("room");
       const room = await SkyWayRoom.FindOrCreate(context,
         { type: "sfu", name: t.room });
-      const me = await room.join({ name: t.member,
+      stage("join");
+      me = await room.join({ name: t.member,
         preventAutoLeaveOnBeforeUnload: true });
       const videoTrack = new MediaStreamTrack({ kind: "video" });
       const audioTrack = new MediaStreamTrack({ kind: "audio" });
@@ -278,17 +313,49 @@ export class SkyWayBridge {
           this.requestKeyframe();
         }
       });
+      stage("publish-video");
       await me.publish(new LocalVideoStream(videoTrack), {
         codecCapabilities: [{ mimeType: "video/h264" }],
         encodings: [{ maxBitrate: 15_000_000, maxFramerate: 60 }],
         metadata: JSON.stringify({ type: "ps5", source: "orbit-bridge" }),
       });
-      await me.publish(new LocalAudioStream(audioTrack), {
-        codecCapabilities: [{ mimeType: "audio/opus" }],
-      });
-      const data = await SkyWayStreamFactory.createDataStream(
-        { ordered: false, maxRetransmits: 0 });
-      await me.publish(data);
+      // Audio/data publish failures must not kill the video join: publish
+      // them non-fatally and retry audio in the background.
+      this.audioPublished = false; this.audioError = null;
+      const publishAudio = async () => {
+        await me.publish(new LocalAudioStream(audioTrack), {
+          codecCapabilities: [{ mimeType: "audio/opus" }],
+        });
+        this.audioPublished = true; this.audioError = null;
+        this.log("[bridge] SkyWay audio published");
+      };
+      stage("publish-audio");
+      try { await publishAudio(); }
+      catch (e) {
+        this.audioError = SkyWayBridge.errDetail(e);
+        this.log("[bridge] audio publish failed (video continues): " +
+          this.audioError);
+        let tries = 0;
+        const retry = setInterval(() => {
+          if (this.audioPublished || !this.skyway || ++tries > 12)
+            return clearInterval(retry);
+          publishAudio().catch((err) =>
+            this.audioError = SkyWayBridge.errDetail(err));
+        }, 5000);
+        retry.unref?.();
+      }
+      stage("publish-data");
+      let data = null;
+      try {
+        data = await SkyWayStreamFactory.createDataStream(
+          { ordered: false, maxRetransmits: 0 });
+        await me.publish(data);
+        this.dataPublished = true;
+      } catch (e) {
+        this.dataPublished = false;
+        this.log("[bridge] data publish failed (video continues): " +
+          SkyWayBridge.errDetail(e));
+      }
       const subscribeData = async (pub) => {
         if (pub.publisher.id === me.id || pub.contentType !== "data") return;
         const { stream } = await me.subscribe(pub.id);
@@ -312,16 +379,29 @@ export class SkyWayBridge {
       try { this.opus.setBitrate(128000); } catch {}
       this.skyway = { context, room, me, videoTrack, audioTrack, data,
         roomName: t.room };
-      this.log(`[bridge] SkyWay joined room=${t.room} member=${t.member}`);
+      stage("joined");
+      this.log(`[bridge] SkyWay joined room=${t.room} member=${t.member}` +
+        ` audio=${this.audioPublished} data=${this.dataPublished}`);
       this.requestKeyframe(true);
       return this.skyway;
     })();
     try {
       const r = await this.joining;
       this.joinError = null;
+      this.nextJoinAt = 0;
+      this.joinAttempts = 0;
       return r;
     } catch (e) {
-      this.joinError = String(e?.message || e).slice(0, 300);
+      this.joinError = `[${this.joinStage}] ` + SkyWayBridge.errDetail(e);
+      // Exponential backoff 3s -> 60s; sender reconnect forces a retry.
+      const wait = Math.min(60_000, 3000 * 2 ** Math.min(5, this.joinAttempts - 1));
+      this.nextJoinAt = Date.now() + wait;
+      this.log(`[bridge] SkyWay join failed stage=${this.joinStage} ` +
+        `attempt=${this.joinAttempts} retryIn=${wait}ms: ${this.joinError}`);
+      // Clean up partial join so zombie members/publications cannot poison
+      // the next attempt.
+      try { await me?.leave(); } catch {}
+      try { context?.dispose?.(); } catch {}
       throw e;
     } finally { this.joining = null; }
   }
@@ -404,6 +484,7 @@ export class SkyWayBridge {
     });
     this.audioTs = (this.audioTs + 960) >>> 0;
     this.skyway.audioTrack.writeRtp(new RtpPacket(header, Buffer.from(opus)));
+    this.stats.audioRtp = (this.stats.audioRtp || 0) + 1;
   }
 }
 
