@@ -1,0 +1,37 @@
+{
+  "name": "android-phone-bridge",
+  "version": "0.4.1",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted MCP bridge for an Android phone",
+  "engines": { "node": ">=22" },
+  "bin": { "phone-bridge": "dist/cli.js" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "package:binary": "node scripts/package-binary.mjs",
+    "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "tsx --test bridge/test/*.test.ts",
+    "test:android": "tsx scripts/android-smoke.ts",
+    "test:android:data": "tsx scripts/android-data.ts",
+    "test:android:boot": "tsx scripts/android-boot.ts",
+    "test:android:unlock": "tsx scripts/android-unlock.ts",
+    "test:android:unlock:shizuku": "tsx scripts/android-unlock-shizuku.ts",
+    "start": "node dist/cli.js",
+    "dev": "tsx bridge/src/cli.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "qrcode": "1.5.4",
+    "ws": "8.23.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/qrcode": "1.5.6",
+    "@types/ws": "^8.18.0",
+    "esbuild": "0.28.2",
+    "postject": "1.0.0-alpha.6",
+    "tsx": "4.23.15",
+    "typescript": "~5.9.3"
+  }
+}

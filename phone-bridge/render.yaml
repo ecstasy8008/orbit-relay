@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: phone-bridge
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: phone-bridge
+    buildCommand: npm ci && npm run build
+    startCommand: node start.mjs
+    healthCheckPath: /health
